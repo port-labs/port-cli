@@ -200,3 +200,127 @@ func TestAPICall_SendsLiteralBodyAndAtDashReadsStdin(t *testing.T) {
 		})
 	}
 }
+
+// recordedAPICall is what newRawAPICallTestServer saw on the endpoint.
+type recordedAPICall struct {
+	hit    bool
+	method string
+	body   string
+}
+
+// newRawAPICallTestServer records the method and the undecoded body sent to endpoint.
+func newRawAPICallTestServer(t *testing.T, endpoint string, got *recordedAPICall) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		if r.URL.Path == endpoint {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read request body: %v", err)
+			}
+			*got = recordedAPICall{hit: true, method: r.Method, body: string(raw)}
+			json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+}
+
+func TestAPICall_DataBodyReading(t *testing.T) {
+	const endpoint = "/actions/my-action/runs"
+	const mebibyte = 1 << 20
+
+	writeBodyFile := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "body.json")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write body file: %v", err)
+		}
+		return path
+	}
+	largeBody := `{"blob":"` + strings.Repeat("abcdefgh", mebibyte/8) + `"}`
+
+	missingPath := filepath.Join(t.TempDir(), "missing.json")
+	emptyFilePath := writeBodyFile(t, "")
+	largeFilePath := writeBodyFile(t, largeBody)
+
+	cases := []struct {
+		name            string
+		data            string
+		stdin           string
+		wantErrContains string
+		wantRequest     bool
+		wantMethod      string
+		wantBody        string
+	}{
+		{
+			name:            "missing file names the path",
+			data:            "@" + missingPath,
+			wantErrContains: missingPath,
+		},
+		{
+			name:            "literal starting with @ is treated as a file path",
+			data:            "@not-a-real-file",
+			wantErrContains: "not-a-real-file",
+		},
+		{
+			// Pins existing behavior: a nil map in RequestParams.Data is marshaled to "null". Not an intended contract.
+			name:        "empty file sends no data and defaults to GET",
+			data:        "@" + emptyFilePath,
+			wantRequest: true,
+			wantMethod:  http.MethodGet,
+			wantBody:    "null",
+		},
+		{
+			name:        "1 MiB body from stdin round-trips intact",
+			data:        "-",
+			stdin:       largeBody,
+			wantRequest: true,
+			wantMethod:  http.MethodPost,
+			wantBody:    largeBody,
+		},
+		{
+			name:        "1 MiB body from file round-trips intact",
+			data:        "@" + largeFilePath,
+			wantRequest: true,
+			wantMethod:  http.MethodPost,
+			wantBody:    largeBody,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got recordedAPICall
+			server := newRawAPICallTestServer(t, endpoint, &got)
+			defer server.Close()
+
+			err := runAPICall(t, server, strings.NewReader(tc.stdin), endpoint, "--data", tc.data)
+
+			if tc.wantErrContains != "" {
+				if err == nil {
+					t.Fatalf("expected an error containing %q, got none", tc.wantErrContains)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("expected error to contain %q, got %v", tc.wantErrContains, err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got.hit != tc.wantRequest {
+				t.Fatalf("expected request sent = %v, got %v", tc.wantRequest, got.hit)
+			}
+			if !tc.wantRequest {
+				return
+			}
+			if got.method != tc.wantMethod {
+				t.Errorf("expected method %s, got %s", tc.wantMethod, got.method)
+			}
+			if got.body != tc.wantBody {
+				t.Errorf("expected body of %d bytes, got %d bytes (equal=%v)", len(tc.wantBody), len(got.body), got.body == tc.wantBody)
+			}
+		})
+	}
+}
