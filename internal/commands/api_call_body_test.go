@@ -77,11 +77,16 @@ func runAPICall(t *testing.T, server *httptest.Server, stdin io.Reader, args ...
 	return rootCmd.ExecuteContext(ctx)
 }
 
+// writeTestAccessToken answers the auth request of the API client with a fixed token.
+func writeTestAccessToken(w http.ResponseWriter) {
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+}
+
 func newAPICallTestServer(t *testing.T, endpoint string, gotMethod *string, gotBody *map[string]any) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth/access_token" {
-			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			writeTestAccessToken(w)
 			return
 		}
 		if r.URL.Path == endpoint {
@@ -213,7 +218,7 @@ func newRawAPICallTestServer(t *testing.T, endpoint string, got *recordedAPICall
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth/access_token" {
-			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			writeTestAccessToken(w)
 			return
 		}
 		if r.URL.Path == endpoint {
@@ -268,7 +273,7 @@ func TestAPICall_DataBodyReading(t *testing.T) {
 		},
 		{
 			// Pins existing behavior: a nil map in RequestParams.Data is marshaled to "null". Not an intended contract.
-			name:        "empty file sends no data and defaults to GET",
+			name:        "empty file defaults to GET and sends body null (existing behavior)",
 			data:        "@" + emptyFilePath,
 			wantRequest: true,
 			wantMethod:  http.MethodGet,
