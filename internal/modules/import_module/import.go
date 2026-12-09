@@ -340,42 +340,38 @@ func isProtectedBlueprint(blueprintID string, includeRuleResults bool) bool {
 	return false
 }
 
-// blueprintRelatesToInheritedOwnership checks if a blueprint has ANY relation to a blueprint with inherited ownership.
-// This is used to skip all entities from such blueprints, since Port will reject them.
-func blueprintRelatesToInheritedOwnership(blueprintID string, inheritedOwnershipBPs map[string]bool, relationTargets map[string]map[string]string) bool {
-	// Get the relation targets for this blueprint
-	bpRelations, ok := relationTargets[blueprintID]
-	if !ok {
-		return false
-	}
-
-	// Check if any relation targets an inherited ownership blueprint
-	for _, targetBP := range bpRelations {
-		if inheritedOwnershipBPs[targetBP] {
-			return true
+// Port computes the team of inherited-ownership entities and rejects an explicit value.
+func withoutTeam(entity api.Entity) api.Entity {
+	stripped := make(api.Entity, len(entity))
+	for k, v := range entity {
+		if k != "team" {
+			stripped[k] = v
 		}
 	}
-
-	return false
+	return stripped
 }
 
-// detectInheritedOwnershipBlueprints fetches blueprints and returns:
+// detectInheritedOwnershipBlueprints fetches the target blueprints and returns:
 // 1. A set of blueprint IDs that have inherited ownership enabled
-// 2. A map of blueprintID -> relationName -> targetBlueprintID for all blueprints
+// 2. A map of blueprintID -> relationName -> targetBlueprintID for required relations
 func (i *Importer) detectInheritedOwnershipBlueprints(ctx context.Context) (map[string]bool, map[string]map[string]string) {
 	inheritedOwnership := make(map[string]bool)
-	relationTargets := make(map[string]map[string]string)
+	requiredRelations := make(map[string]map[string]string)
 
 	blueprints, err := i.client.GetBlueprints(ctx)
 	if err != nil {
 		// If we can't fetch blueprints, return empty maps and let errors occur naturally
-		return inheritedOwnership, relationTargets
+		return inheritedOwnership, requiredRelations
 	}
 
 	for _, bp := range blueprints {
 		id, ok := bp["identifier"].(string)
 		if !ok || id == "" {
 			continue
+		}
+
+		if ownership, ok := bp["ownership"].(map[string]interface{}); ok && ownership["type"] == "Inherited" {
+			inheritedOwnership[id] = true
 		}
 
 		// Check for teamInheritance field with inheritOwnership property
@@ -390,20 +386,21 @@ func (i *Importer) detectInheritedOwnershipBlueprints(ctx context.Context) (map[
 			inheritedOwnership[id] = true
 		}
 
-		// Extract relation targets for this blueprint
 		if relations, ok := bp["relations"].(map[string]interface{}); ok {
-			relationTargets[id] = make(map[string]string)
 			for relName, relDef := range relations {
-				if relMap, ok := relDef.(map[string]interface{}); ok {
-					if target, ok := relMap["target"].(string); ok {
-						relationTargets[id][relName] = target
+				relMap, _ := relDef.(map[string]interface{})
+				target, _ := relMap["target"].(string)
+				if required, _ := relMap["required"].(bool); required && target != "" {
+					if requiredRelations[id] == nil {
+						requiredRelations[id] = make(map[string]string)
 					}
+					requiredRelations[id][relName] = target
 				}
 			}
 		}
 	}
 
-	return inheritedOwnership, relationTargets
+	return inheritedOwnership, requiredRelations
 }
 
 // Importer handles importing data to Port with proper dependency ordering.
@@ -1247,92 +1244,82 @@ func (i *Importer) importSidebarPipeline(ctx context.Context, pipeline []Sidebar
 }
 
 // ImportEntities imports entities with two-phase bulk approach.
-// Phase 1: bulk upsert all entities with relations stripped.
-// Phase 2: bulk upsert entities that have relations (upsert=true, entities exist from Phase 1).
+// Phase 1: bulk upsert all entities with only their required relations, blueprint by blueprint,
+// targets of required relations first.
+// Phase 2: bulk upsert entities that have other relations (upsert=true, entities exist from Phase 1).
 func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, includeRuleResults bool, result *Result) error {
 	if len(entities) == 0 {
 		return nil
 	}
 
-	// Fetch blueprints to detect those with inherited ownership and build relation target map
-	inheritedOwnershipBPs, relationTargets := i.detectInheritedOwnershipBlueprints(ctx)
+	inheritedOwnershipBPs, requiredRelations := i.detectInheritedOwnershipBlueprints(ctx)
 
-	// Build set of blueprints that relate to inherited ownership blueprints
-	blueprintsToSkip := make(map[string]bool)
-	for bpID := range relationTargets {
-		if blueprintRelatesToInheritedOwnership(bpID, inheritedOwnershipBPs, relationTargets) {
-			blueprintsToSkip[bpID] = true
-		}
-	}
-
-	// Filter out entities that:
-	// 1. Belong to protected system blueprints
-	// 2. Belong to blueprints with inherited ownership
-	// 3. Belong to blueprints that have relations to inherited ownership blueprints
-	filteredEntities := make([]api.Entity, 0, len(entities))
+	// Filter out entities of protected system blueprints.
+	byBlueprint := make(map[string][]api.Entity)
+	var blueprintIDs []string
 	protectedSkipped := 0
-	inheritedOwnershipSkipped := 0
+	total := 0
 	for _, entity := range entities {
 		blueprintID, _ := entity["blueprint"].(string)
+		entityID, _ := entity["identifier"].(string)
+		if blueprintID == "" || entityID == "" {
+			continue
+		}
 		if isProtectedBlueprint(blueprintID, includeRuleResults) {
 			protectedSkipped++
 			continue
 		}
 		if inheritedOwnershipBPs[blueprintID] {
-			inheritedOwnershipSkipped++
-			continue
+			entity = withoutTeam(entity)
 		}
-		// Check if blueprint has relations to inherited ownership blueprints
-		if blueprintsToSkip[blueprintID] {
-			inheritedOwnershipSkipped++
-			continue
+		if _, seen := byBlueprint[blueprintID]; !seen {
+			blueprintIDs = append(blueprintIDs, blueprintID)
 		}
 		if blueprintID == "_user" {
 			entity = withoutUserStatus(entity)
 		}
-		filteredEntities = append(filteredEntities, entity)
+		byBlueprint[blueprintID] = append(byBlueprint[blueprintID], entity)
+		total++
 	}
 
 	skippedMsg := ""
-	if protectedSkipped > 0 || inheritedOwnershipSkipped > 0 {
-		parts := []string{}
-		if protectedSkipped > 0 {
-			parts = append(parts, fmt.Sprintf("%d protected", protectedSkipped))
-		}
-		if inheritedOwnershipSkipped > 0 {
-			parts = append(parts, fmt.Sprintf("%d inherited-ownership", inheritedOwnershipSkipped))
-		}
-		skippedMsg = fmt.Sprintf(" (skipped %s)", strings.Join(parts, ", "))
+	if protectedSkipped > 0 {
+		skippedMsg = fmt.Sprintf(" (skipped %d protected)", protectedSkipped)
 	}
 
-	total := len(filteredEntities)
-
-	// Separate entities with and without relations
-	entitiesWithRelations := make([]api.Entity, 0)
-	for _, entity := range filteredEntities {
-		if HasEntityRelations(entity) {
-			entitiesWithRelations = append(entitiesWithRelations, entity)
-		}
-	}
-
-	// Phase 1: Bulk upsert all entities with relations stripped
+	// Phase 1: Bulk upsert all entities with only their required relations
 	i.reportProgress(fmt.Sprintf("Entities Phase 1%s", skippedMsg), 0, total)
 	processedCount := 0
 	var progressMu sync.Mutex
 	successfulEntities := make(map[string]bool)
 	var successMu sync.Mutex
 
-	strippedEntities := make([]api.Entity, 0, len(filteredEntities))
-	for _, entity := range filteredEntities {
-		bp, ok1 := entity["blueprint"].(string)
-		id, ok2 := entity["identifier"].(string)
-		if !ok1 || !ok2 || bp == "" || id == "" {
-			continue
+	var entitiesWithRelations []api.Entity
+	for _, blueprintID := range orderByRequiredRelations(blueprintIDs, requiredRelations) {
+		required := requiredRelations[blueprintID]
+		bpEntities := byBlueprint[blueprintID]
+		levels := []map[string]bool{nil}
+		if index := newSelfRequiredIndex(blueprintID, required); index != nil {
+			for _, entity := range bpEntities {
+				index.add(entity)
+			}
+			levels = index.levels()
 		}
-		strippedEntities = append(strippedEntities, StripEntityRelations(entity))
+		for _, level := range levels {
+			stripped := make([]api.Entity, 0, len(bpEntities))
+			for _, entity := range bpEntities {
+				if entityID, _ := entity["identifier"].(string); level == nil || level[entityID] {
+					stripped = append(stripped, stripOptionalRelations(entity, required))
+				}
+			}
+			i.bulkUpsertEntities(ctx, stripped, false, result, successfulEntities, &successMu, "Entities Phase 1", total, &processedCount, &progressMu)
+		}
+		for _, entity := range bpEntities {
+			if hasOptionalRelations(entity, required) {
+				entitiesWithRelations = append(entitiesWithRelations, entity)
+			}
+		}
 	}
-
-	i.bulkUpsertEntities(ctx, strippedEntities, false, result, successfulEntities, &successMu, "Entities Phase 1", total, &processedCount, &progressMu)
 
 	// Phase 2: Bulk update entities with relations (upsert=true — known to exist from Phase 1)
 	if len(entitiesWithRelations) > 0 {
@@ -1379,12 +1366,21 @@ func (i *Importer) processBulkChunk(
 	upsert bool,
 	result *Result,
 	successfulEntities map[string]bool,
+	trackSuccess func(entityID string) bool,
 	successMu *sync.Mutex,
 	phaseName string,
 	total int,
 	processedCount *int,
 	progressMu *sync.Mutex,
 ) {
+	recordSuccess := func(id string) {
+		if successfulEntities == nil || (trackSuccess != nil && !trackSuccess(id)) {
+			return
+		}
+		successMu.Lock()
+		successfulEntities[fmt.Sprintf("%s:%s", blueprintID, id)] = true
+		successMu.Unlock()
+	}
 	bulkErrs, err := i.postEntityBulk(ctx, blueprintID, chunk, upsert)
 	if err != nil {
 		i.mu.Lock()
@@ -1419,11 +1415,7 @@ func (i *Importer) processBulkChunk(
 			}
 		} else {
 			created++
-			if successfulEntities != nil {
-				successMu.Lock()
-				successfulEntities[fmt.Sprintf("%s:%s", blueprintID, id)] = true
-				successMu.Unlock()
-			}
+			recordSuccess(id)
 		}
 	}
 
@@ -1450,11 +1442,7 @@ func (i *Importer) processBulkChunk(
 					i.mu.Unlock()
 				} else {
 					updated++
-					if successfulEntities != nil {
-						successMu.Lock()
-						successfulEntities[fmt.Sprintf("%s:%s", blueprintID, id)] = true
-						successMu.Unlock()
-					}
+					recordSuccess(id)
 				}
 			}
 		}
@@ -1511,7 +1499,7 @@ func (i *Importer) bulkUpsertEntities(
 			}
 			chunk := ents[start:end]
 			pool.Go(func() {
-				i.processBulkChunk(ctx, bp, chunk, upsert, result, successfulEntities, successMu, phaseName, total, processedCount, progressMu)
+				i.processBulkChunk(ctx, bp, chunk, upsert, result, successfulEntities, nil, successMu, phaseName, total, processedCount, progressMu)
 			})
 		}
 	}

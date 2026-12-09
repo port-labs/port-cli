@@ -2411,3 +2411,54 @@ func TestImportEntities_UsesBulkForBothPhases(t *testing.T) {
 		t.Error("progress must report 'Entities Phase 2 (relations)'")
 	}
 }
+
+func TestImportEntities_KeepsRequiredRelationsAndOrdersTargetsFirst(t *testing.T) {
+	var calls []bulkCall
+	client := bulkRecordingServer(t, []map[string]interface{}{
+		{"identifier": "zone"},
+		{"identifier": "service", "relations": map[string]interface{}{
+			"zone":   map[string]interface{}{"target": "zone", "required": true},
+			"domain": map[string]interface{}{"target": "domain"},
+		}},
+		{"identifier": "node", "relations": map[string]interface{}{
+			"parent": map[string]interface{}{"target": "node", "required": true},
+		}},
+	}, &calls)
+
+	entities := []api.Entity{
+		{"identifier": "svc-1", "blueprint": "service", "relations": map[string]interface{}{"zone": "zone-1", "domain": "dom-1"}},
+		{"identifier": "svc-2", "blueprint": "service", "relations": map[string]interface{}{"zone": "zone-1"}},
+		{"identifier": "leaf", "blueprint": "node", "relations": map[string]interface{}{"parent": "root"}},
+		{"identifier": "root", "blueprint": "node", "relations": map[string]interface{}{"parent": "root"}},
+		{"identifier": "zone-1", "blueprint": "zone"},
+	}
+	if err := NewImporter(client).ImportEntities(context.Background(), entities, false, &Result{}); err != nil {
+		t.Fatalf("ImportEntities error: %v", err)
+	}
+
+	var creates []string
+	var relationUpdates []string
+	for _, call := range calls {
+		for _, e := range call.entities {
+			id := fmt.Sprint(e["identifier"])
+			if call.upsert == "true" {
+				relationUpdates = append(relationUpdates, id)
+				continue
+			}
+			creates = append(creates, id)
+			if id == "svc-1" && !reflect.DeepEqual(e["relations"], map[string]interface{}{"zone": "zone-1"}) {
+				t.Errorf("expected only the required relation on create, got %v", e["relations"])
+			}
+		}
+	}
+	position := map[string]int{}
+	for idx, id := range creates {
+		position[id] = idx
+	}
+	if len(creates) != len(entities) || position["zone-1"] > position["svc-1"] || position["root"] > position["leaf"] {
+		t.Errorf("expected zone-1 before services and root before leaf, got creates %v", creates)
+	}
+	if !reflect.DeepEqual(relationUpdates, []string{"svc-1"}) {
+		t.Errorf("expected a relation update only for svc-1, got %v", relationUpdates)
+	}
+}

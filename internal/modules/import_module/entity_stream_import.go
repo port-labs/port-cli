@@ -3,9 +3,11 @@ package import_module
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -85,6 +87,7 @@ func (p *entityPartitions) list() []entityPartition {
 			Path:      path,
 		})
 	}
+	sort.Slice(result, func(a, b int) bool { return result[a].Blueprint < result[b].Blueprint })
 	return result
 }
 
@@ -143,22 +146,159 @@ func forEachPartitionEntity(ctx context.Context, path string, yield func(api.Ent
 // EntityImportContext holds target blueprint metadata used by entity imports.
 type EntityImportContext struct {
 	InheritedOwnershipBlueprints map[string]bool
-	BlueprintsToSkip             map[string]bool
+	// Blueprint -> required relation -> target; Port rejects entities sent without these.
+	RequiredRelations map[string]map[string]string
 }
 
 // NewEntityImportContext prepares the target-side metadata used by blueprint-scoped entity imports.
 func (i *Importer) NewEntityImportContext(ctx context.Context) *EntityImportContext {
-	inheritedOwnershipBPs, relationTargets := i.detectInheritedOwnershipBlueprints(ctx)
-	blueprintsToSkip := make(map[string]bool)
-	for bpID := range relationTargets {
-		if blueprintRelatesToInheritedOwnership(bpID, inheritedOwnershipBPs, relationTargets) {
-			blueprintsToSkip[bpID] = true
-		}
-	}
+	inheritedOwnershipBPs, requiredRelations := i.detectInheritedOwnershipBlueprints(ctx)
 	return &EntityImportContext{
 		InheritedOwnershipBlueprints: inheritedOwnershipBPs,
-		BlueprintsToSkip:             blueprintsToSkip,
+		RequiredRelations:            requiredRelations,
 	}
+}
+
+type BlueprintEntities struct {
+	Blueprint string
+	Entities  entitystream.PageIterator
+}
+
+func orderByRequiredRelations(ids []string, requiredRelations map[string]map[string]string) []string {
+	present := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		present[id] = true
+	}
+
+	ordered := make([]string, 0, len(ids))
+	visited := make(map[string]bool, len(ids))
+	var visit func(id string)
+	visit = func(id string) {
+		if visited[id] {
+			return
+		}
+		visited[id] = true
+		targets := make([]string, 0, len(requiredRelations[id]))
+		for _, target := range requiredRelations[id] {
+			targets = append(targets, target)
+		}
+		sort.Strings(targets)
+		for _, target := range targets {
+			if present[target] {
+				visit(target)
+			}
+		}
+		ordered = append(ordered, id)
+	}
+	for _, id := range ids {
+		visit(id)
+	}
+	return ordered
+}
+
+// Port rejects an entity whose required parent does not exist yet, even within one bulk request.
+type selfRequiredIndex struct {
+	relations []string
+	parents   map[string][]string
+}
+
+func newSelfRequiredIndex(blueprintID string, required map[string]string) *selfRequiredIndex {
+	var relations []string
+	for name, target := range required {
+		if target == blueprintID {
+			relations = append(relations, name)
+		}
+	}
+	if len(relations) == 0 {
+		return nil
+	}
+	return &selfRequiredIndex{relations: relations, parents: make(map[string][]string)}
+}
+
+func (x *selfRequiredIndex) add(entity api.Entity) {
+	id, _ := entity["identifier"].(string)
+	relations, _ := entity["relations"].(map[string]interface{})
+	var parents []string
+	for _, name := range x.relations {
+		switch value := relations[name].(type) {
+		case string:
+			parents = append(parents, value)
+		case []interface{}:
+			for _, item := range value {
+				if parent, ok := item.(string); ok {
+					parents = append(parents, parent)
+				}
+			}
+		}
+	}
+	x.parents[id] = parents
+}
+
+// Required entities that were not added are expected to exist already; cycles are cut.
+func (x *selfRequiredIndex) levels() []map[string]bool {
+	depth := make(map[string]int, len(x.parents))
+	visiting := make(map[string]bool)
+	var visit func(id string) int
+	visit = func(id string) int {
+		if d, ok := depth[id]; ok {
+			return d
+		}
+		if visiting[id] {
+			return -1
+		}
+		visiting[id] = true
+		d := 0
+		for _, parent := range x.parents[id] {
+			if _, added := x.parents[parent]; added && parent != id {
+				d = max(d, visit(parent)+1)
+			}
+		}
+		visiting[id] = false
+		depth[id] = d
+		return d
+	}
+
+	// Sorted so that where a cycle is cut does not depend on map iteration order.
+	ids := make([]string, 0, len(x.parents))
+	for id := range x.parents {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	var levels []map[string]bool
+	for _, id := range ids {
+		d := visit(id)
+		for len(levels) <= d {
+			levels = append(levels, make(map[string]bool))
+		}
+		levels[d][id] = true
+	}
+	return levels
+}
+
+func hasOptionalRelations(entity api.Entity, required map[string]string) bool {
+	relations, _ := entity["relations"].(map[string]interface{})
+	for name := range relations {
+		if _, ok := required[name]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func stripOptionalRelations(entity api.Entity, required map[string]string) api.Entity {
+	stripped := StripEntityRelations(entity)
+	relations, _ := entity["relations"].(map[string]interface{})
+	kept := make(map[string]interface{})
+	for name := range required {
+		if value, ok := relations[name]; ok && value != nil {
+			kept[name] = value
+		}
+	}
+	if len(kept) > 0 {
+		stripped["relations"] = kept
+	}
+	return stripped
 }
 
 // EntityStreamOptions controls blueprint-scoped entity import from any iterator.
@@ -181,16 +321,58 @@ func (i *Importer) ImportEntitiesFromStream(ctx context.Context, inputPath strin
 	}
 	defer partitions.cleanup()
 
-	importCtx := i.NewEntityImportContext(ctx)
-	currentSource := entitystream.FromAPI(i.client)
-
+	var blueprints []BlueprintEntities
 	for _, partition := range partitions.list() {
-		iterator := entitystream.JSONLPageIterator(partition.Path, EntityBulkBatchSize)
-		if err := i.ImportBlueprintEntities(ctx, partition.Blueprint, iterator, currentSource, entityStreamOptionsFromImportOptions(opts), result, dryRun, importCtx, filepath.Dir(partition.Path)); err != nil {
-			return err
+		blueprints = append(blueprints, BlueprintEntities{
+			Blueprint: partition.Blueprint,
+			Entities:  entitystream.JSONLPageIterator(partition.Path, EntityBulkBatchSize),
+		})
+	}
+	return i.ImportEntitiesOfBlueprints(ctx, blueprints, entitystream.FromAPI(i.client), entityStreamOptionsFromImportOptions(opts), result, dryRun, nil, partitions.dir)
+}
+
+// Optional relations are set last because they can reference blueprints imported later.
+func (i *Importer) ImportEntitiesOfBlueprints(
+	ctx context.Context,
+	blueprints []BlueprintEntities,
+	currentSource entitystream.BlueprintEntitySource,
+	opts EntityStreamOptions,
+	result *Result,
+	dryRun bool,
+	importCtx *EntityImportContext,
+	tempDir string,
+) error {
+	if importCtx == nil {
+		importCtx = i.NewEntityImportContext(ctx)
+	}
+	byBlueprint := make(map[string]BlueprintEntities, len(blueprints))
+	ids := make([]string, 0, len(blueprints))
+	for _, bp := range blueprints {
+		byBlueprint[bp.Blueprint] = bp
+		ids = append(ids, bp.Blueprint)
+	}
+
+	// Queued relation phases still run after a failure, for entities already created and to remove temporary files.
+	var errs []error
+	var phased []string
+	var relationPhases []func() error
+	for _, id := range orderByRequiredRelations(ids, importCtx.RequiredRelations) {
+		relationPhase, err := i.importBlueprintEntities(ctx, id, byBlueprint[id].Entities, currentSource, opts, result, dryRun, importCtx, tempDir)
+		if relationPhase != nil {
+			phased = append(phased, id)
+			relationPhases = append(relationPhases, relationPhase)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("entities %s: %w", id, err))
+			break
 		}
 	}
-	return nil
+	for idx, relationPhase := range relationPhases {
+		if err := relationPhase(); err != nil {
+			errs = append(errs, fmt.Errorf("entity relations %s: %w", phased[idx], err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ImportBlueprintEntities imports one blueprint's desired entities from a page iterator.
@@ -205,8 +387,32 @@ func (i *Importer) ImportBlueprintEntities(
 	importCtx *EntityImportContext,
 	tempDir string,
 ) error {
+	relationPhase, err := i.importBlueprintEntities(ctx, blueprintID, desired, currentSource, opts, result, dryRun, importCtx, tempDir)
+	if relationPhase == nil {
+		return err
+	}
+	// Entities created before a Phase 1 failure still get their relations.
+	if relErr := relationPhase(); relErr != nil {
+		return errors.Join(err, relErr)
+	}
+	return err
+}
+
+// The returned relation phase is non-nil even with an error if entities may already exist.
+func (i *Importer) importBlueprintEntities(
+	ctx context.Context,
+	blueprintID string,
+	desired entitystream.PageIterator,
+	currentSource entitystream.BlueprintEntitySource,
+	opts EntityStreamOptions,
+	result *Result,
+	dryRun bool,
+	importCtx *EntityImportContext,
+	tempDir string,
+) (func() error, error) {
+	noRelationPhase := func() error { return nil }
 	if blueprintID == "" {
-		return nil
+		return noRelationPhase, nil
 	}
 	if importCtx == nil {
 		importCtx = i.NewEntityImportContext(ctx)
@@ -216,28 +422,38 @@ func (i *Importer) ImportBlueprintEntities(
 		if strings.Contains(err.Error(), "410 Gone") {
 			currentMap = make(map[string]api.Entity)
 		} else {
-			return err
+			return nil, err
 		}
 	}
 
-	cleanupTempDir := false
-	if tempDir == "" {
+	ownTempDir := tempDir == ""
+	if ownTempDir {
 		tempDir, err = os.MkdirTemp("", "port-cli-import-entities-*")
 		if err != nil {
-			return err
+			return nil, err
 		}
-		cleanupTempDir = true
 	}
-	if cleanupTempDir {
-		defer os.RemoveAll(tempDir)
+	changedPath := ""
+	cleanup := func() {
+		if changedPath != "" {
+			os.Remove(changedPath)
+		}
+		if ownTempDir {
+			os.RemoveAll(tempDir)
+		}
 	}
+	relationPhaseOwnsCleanup := false
+	defer func() {
+		if !relationPhaseOwnsCleanup {
+			cleanup()
+		}
+	}()
 
 	changedFile, err := os.CreateTemp(tempDir, safePartitionName(blueprintID)+"-changed-*.jsonl")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	changedPath := changedFile.Name()
-	defer os.Remove(changedPath)
+	changedPath = changedFile.Name()
 	changedEncoder := json.NewEncoder(changedFile)
 	changedCount := 0
 	entityIDFilter := stringSet(opts.EntityIDs)
@@ -254,15 +470,20 @@ func (i *Importer) ImportBlueprintEntities(
 		if len(entityIDFilter) > 0 && !entityIDFilter[entityID] {
 			return nil
 		}
-		if isProtectedBlueprint(bpID, opts.IncludeRuleResults) || importCtx.InheritedOwnershipBlueprints[bpID] || importCtx.BlueprintsToSkip[bpID] {
+		if isProtectedBlueprint(bpID, opts.IncludeRuleResults) {
 			return nil
+		}
+		ignoreFields := []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}
+		if importCtx.InheritedOwnershipBlueprints[bpID] {
+			entity = withoutTeam(entity)
+			ignoreFields = append(ignoreFields, "team")
 		}
 		currentEntity, exists := currentMap[entityID]
 		if bpID == "_user" {
 			entity = withoutUserStatus(entity)
 			currentEntity = keptByUserMerge(entity, currentEntity)
 		}
-		if exists && resourcesEqual(entity, currentEntity, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
+		if exists && resourcesEqual(entity, currentEntity, ignoreFields) {
 			if opts.OnEntitySkipped != nil {
 				opts.OnEntitySkipped(entity)
 			}
@@ -283,10 +504,10 @@ func (i *Importer) ImportBlueprintEntities(
 		err = closeErr
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if dryRun || changedCount == 0 {
-		return nil
+		return noRelationPhase, nil
 	}
 
 	i.reportProgress("Entities Phase 1", 0, changedCount)
@@ -294,21 +515,39 @@ func (i *Importer) ImportBlueprintEntities(
 	var progressMu sync.Mutex
 	successfulEntities := make(map[string]bool)
 	var successMu sync.Mutex
-	if err := i.processChangedEntityFile(ctx, changedPath, false, result, successfulEntities, &successMu, "Entities Phase 1", changedCount, &processedCount, &progressMu); err != nil {
-		return err
+	required := importCtx.RequiredRelations[blueprintID]
+	levels := []map[string]bool{nil}
+	if index := newSelfRequiredIndex(blueprintID, required); index != nil {
+		if err := forEachPartitionEntity(ctx, changedPath, func(entity api.Entity) error {
+			index.add(entity)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		levels = index.levels()
 	}
 
-	relationCount, err := countSuccessfulRelationEntities(ctx, changedPath, successfulEntities, &successMu)
-	if err != nil {
-		return err
+	relationPhaseOwnsCleanup = true
+	relationPhase := func() error {
+		defer cleanup()
+		relationCount, err := countSuccessfulRelationEntities(ctx, changedPath, required, successfulEntities, &successMu)
+		if err != nil {
+			return err
+		}
+		if relationCount == 0 {
+			return nil
+		}
+		i.reportProgress("Entities Phase 2 (relations)", 0, relationCount)
+		phase2Count := 0
+		var phase2ProgressMu sync.Mutex
+		return i.processChangedEntityFile(ctx, changedPath, true, nil, required, nil, successfulEntities, &successMu, "Entities Phase 2 (relations)", relationCount, &phase2Count, &phase2ProgressMu)
 	}
-	if relationCount == 0 {
-		return nil
+	for _, level := range levels {
+		if err := i.processChangedEntityFile(ctx, changedPath, false, level, required, result, successfulEntities, &successMu, "Entities Phase 1", changedCount, &processedCount, &progressMu); err != nil {
+			return relationPhase, err
+		}
 	}
-	i.reportProgress("Entities Phase 2 (relations)", 0, relationCount)
-	phase2Count := 0
-	var phase2ProgressMu sync.Mutex
-	return i.processChangedEntityFile(ctx, changedPath, true, nil, successfulEntities, &successMu, "Entities Phase 2 (relations)", relationCount, &phase2Count, &phase2ProgressMu)
+	return relationPhase, nil
 }
 
 func stringSet(values []string) map[string]bool {
@@ -326,6 +565,8 @@ func (i *Importer) processChangedEntityFile(
 	ctx context.Context,
 	path string,
 	withRelations bool,
+	only map[string]bool,
+	requiredRelations map[string]string,
 	result *Result,
 	successfulEntities map[string]bool,
 	successMu *sync.Mutex,
@@ -335,13 +576,21 @@ func (i *Importer) processChangedEntityFile(
 	progressMu *sync.Mutex,
 ) error {
 	batches := make(map[string][]api.Entity)
+	// Only entities with optional relations need Phase 2; recording just those bounds memory.
+	optionalInBatch := make(map[string]map[string]bool)
 	flush := func(bpID string) {
 		chunk := batches[bpID]
 		if len(chunk) == 0 {
 			return
 		}
-		i.processBulkChunk(ctx, bpID, chunk, withRelations, result, successfulEntities, successMu, phaseName, total, processedCount, progressMu)
+		var trackSuccess func(string) bool
+		if !withRelations {
+			ids := optionalInBatch[bpID]
+			trackSuccess = func(id string) bool { return ids[id] }
+		}
+		i.processBulkChunk(ctx, bpID, chunk, withRelations, result, successfulEntities, trackSuccess, successMu, phaseName, total, processedCount, progressMu)
 		batches[bpID] = nil
+		optionalInBatch[bpID] = nil
 	}
 	err := forEachPartitionEntity(ctx, path, func(entity api.Entity) error {
 		bpID, _ := entity["blueprint"].(string)
@@ -349,15 +598,24 @@ func (i *Importer) processChangedEntityFile(
 		if bpID == "" || entityID == "" {
 			return nil
 		}
+		if only != nil && !only[entityID] {
+			return nil
+		}
 		if withRelations {
 			successMu.Lock()
 			success := successfulEntities[fmt.Sprintf("%s:%s", bpID, entityID)]
 			successMu.Unlock()
-			if !success || !HasEntityRelations(entity) {
+			if !success || !hasOptionalRelations(entity, requiredRelations) {
 				return nil
 			}
 		} else {
-			entity = StripEntityRelations(entity)
+			if hasOptionalRelations(entity, requiredRelations) {
+				if optionalInBatch[bpID] == nil {
+					optionalInBatch[bpID] = make(map[string]bool)
+				}
+				optionalInBatch[bpID][entityID] = true
+			}
+			entity = stripOptionalRelations(entity, requiredRelations)
 		}
 		batches[bpID] = append(batches[bpID], entity)
 		if len(batches[bpID]) >= EntityBulkBatchSize {
@@ -371,10 +629,10 @@ func (i *Importer) processChangedEntityFile(
 	return err
 }
 
-func countSuccessfulRelationEntities(ctx context.Context, path string, successfulEntities map[string]bool, successMu *sync.Mutex) (int, error) {
+func countSuccessfulRelationEntities(ctx context.Context, path string, requiredRelations map[string]string, successfulEntities map[string]bool, successMu *sync.Mutex) (int, error) {
 	count := 0
 	err := forEachPartitionEntity(ctx, path, func(entity api.Entity) error {
-		if !HasEntityRelations(entity) {
+		if !hasOptionalRelations(entity, requiredRelations) {
 			return nil
 		}
 		bpID, _ := entity["blueprint"].(string)

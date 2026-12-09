@@ -1909,7 +1909,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 	return result, nil
 }
 
-// migrateEntities migrates entities for blueprints one at a time. cachedEntities
+// migrateEntities migrates entities for the given blueprints. cachedEntities
 // holds, per blueprint, entities already fetched from the source during the
 // AutoScopeBlueprints relevance pre-scan (see blueprintHasMatchingEntity) —
 // when present for a blueprint, it's used in place of a fresh source fetch.
@@ -1946,6 +1946,7 @@ func (m *Module) migrateEntities(ctx context.Context, blueprints []api.Blueprint
 		},
 	}
 
+	var blueprintEntities []import_module.BlueprintEntities
 	for _, blueprint := range blueprints {
 		bpID, _ := blueprint["identifier"].(string)
 		if bpID == "" {
@@ -1967,11 +1968,18 @@ func (m *Module) migrateEntities(ctx context.Context, blueprints []api.Blueprint
 		} else {
 			iterator = entitystream.BlueprintIterator(source, bpID)
 		}
-		if err := entityImporter.ImportBlueprintEntities(ctx, bpID, iterator, currentSource, streamOpts, importResult, dryRun, importCtx, tempDir); err != nil {
-			flushImportResult()
-			result.Errors = append(result.Errors, fmt.Sprintf("Entities %s: %v", bpID, err))
-			return fmt.Errorf("entities %s: %w", bpID, err)
+		blueprintEntities = append(blueprintEntities, import_module.BlueprintEntities{Blueprint: bpID, Entities: iterator})
+	}
+	if err := entityImporter.ImportEntitiesOfBlueprints(ctx, blueprintEntities, currentSource, streamOpts, importResult, dryRun, importCtx, tempDir); err != nil {
+		flushImportResult()
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, e := range joined.Unwrap() {
+				result.Errors = append(result.Errors, e.Error())
+			}
+		} else {
+			result.Errors = append(result.Errors, err.Error())
 		}
+		return err
 	}
 
 	flushImportResult()
