@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -196,6 +197,130 @@ func TestAPICall_SendsLiteralBodyAndAtDashReadsStdin(t *testing.T) {
 			}
 			if properties["name"] != tc.want {
 				t.Errorf("expected name %q, got %v", tc.want, properties["name"])
+			}
+		})
+	}
+}
+
+// apiCallRecorder records what a test server received at the endpoint under test.
+type apiCallRecorder struct {
+	hit    bool
+	method string
+	body   []byte
+}
+
+func newAPICallRecordingServer(t *testing.T, endpoint string, rec *apiCallRecorder) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		if r.URL.Path == endpoint {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read request body: %v", err)
+			}
+			rec.hit = true
+			rec.method = r.Method
+			rec.body = body
+			json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+}
+
+func TestAPICall_BodyReading(t *testing.T) {
+	const endpoint = "/actions/my-action/runs"
+	const blob = "0123456789abcdef"
+	largeBlob := strings.Repeat(blob, 65536) // 1 MiB
+	largeBodyJSON := `{"properties":{"blob":"` + largeBlob + `"}}`
+	largeBodyWant := map[string]any{"properties": map[string]any{"blob": largeBlob}}
+
+	writeFile := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "body.json")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write body file: %v", err)
+		}
+		return path
+	}
+
+	cases := []struct {
+		name            string
+		data            func(t *testing.T) string
+		stdin           string
+		wantErrContains string
+		wantMethod      string
+		wantBody        map[string]any
+	}{
+		{
+			name:       "empty file sends a GET with no payload",
+			data:       func(t *testing.T) string { return "@" + writeFile(t, "") },
+			wantMethod: http.MethodGet,
+		},
+		{
+			name:            "@ literal that is not a real path fails and names the path",
+			data:            func(t *testing.T) string { return "@not-a-file" },
+			wantErrContains: "not-a-file",
+		},
+		{
+			name:       "1 MiB body via stdin round-trips intact",
+			data:       func(t *testing.T) string { return "-" },
+			stdin:      largeBodyJSON,
+			wantMethod: http.MethodPost,
+			wantBody:   largeBodyWant,
+		},
+		{
+			name:       "1 MiB body via file round-trips intact",
+			data:       func(t *testing.T) string { return "@" + writeFile(t, largeBodyJSON) },
+			wantMethod: http.MethodPost,
+			wantBody:   largeBodyWant,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec apiCallRecorder
+			server := newAPICallRecordingServer(t, endpoint, &rec)
+			defer server.Close()
+
+			err := runAPICall(t, server, strings.NewReader(tc.stdin), endpoint, "--data", tc.data(t))
+
+			if tc.wantErrContains != "" {
+				if err == nil {
+					t.Fatalf("expected an error containing %q, got none", tc.wantErrContains)
+				}
+				if !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("expected error to contain %q, got %v", tc.wantErrContains, err)
+				}
+				if rec.hit {
+					t.Errorf("expected no request to %s, got %s", endpoint, rec.method)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !rec.hit {
+				t.Fatalf("expected a request to %s", endpoint)
+			}
+			if rec.method != tc.wantMethod {
+				t.Errorf("expected %s, got %q", tc.wantMethod, rec.method)
+			}
+			if tc.wantBody == nil {
+				// The client marshals the absent body as JSON null.
+				if got := strings.TrimSpace(string(rec.body)); got != "" && got != "null" {
+					t.Errorf("expected no request payload, got %q", got)
+				}
+				return
+			}
+			var gotBody map[string]any
+			if err := json.Unmarshal(rec.body, &gotBody); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+			if !reflect.DeepEqual(gotBody, tc.wantBody) {
+				t.Errorf("request body did not round-trip intact (%d bytes received)", len(rec.body))
 			}
 		})
 	}
