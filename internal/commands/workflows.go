@@ -218,7 +218,7 @@ port api workflows triggers list --org my-org`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			for flagName, value := range map[string]string{"blueprint": blueprint, "entity": entity} {
 				if cmd.Flags().Changed(flagName) && value == "" {
-					return fmt.Errorf("--%s must not be empty", flagName)
+					return fmt.Errorf("invalid value for --%s: it must not be empty", flagName)
 				}
 			}
 
@@ -309,7 +309,7 @@ port api workflows runs list --format yaml
 port api workflows runs list --org my-org`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if limit <= 0 {
-				return fmt.Errorf("--limit must be a positive number, got %d", limit)
+				return fmt.Errorf("invalid value for --limit: %d. It must be a positive number", limit)
 			}
 			for flagName, flag := range map[string]struct {
 				values  []string
