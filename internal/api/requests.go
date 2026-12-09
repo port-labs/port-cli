@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 )
 
 // Blueprint represents a Port blueprint.
@@ -1408,4 +1409,67 @@ func (c *Client) GetAuditLogs(ctx context.Context) ([]AuditLog, error) {
 	}
 
 	return result.Audits, nil
+}
+
+// Workflow represents a Port workflow.
+type Workflow map[string]interface{}
+
+// GetWorkflows retrieves all workflows, including deleted ones when includeDeleted is true.
+func (c *Client) GetWorkflows(ctx context.Context, includeDeleted bool) ([]Workflow, error) {
+	var params map[string]string
+	if includeDeleted {
+		params = map[string]string{"isDeleted": "true"}
+	}
+	resp, err := c.request(ctx, "GET", "/workflows", nil, params)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		Workflows []Workflow `json:"workflows"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflows: %w", err)
+	}
+
+	return result.Workflows, nil
+}
+
+// GetWorkflow retrieves a specific workflow.
+func (c *Client) GetWorkflow(ctx context.Context, workflowID string) (Workflow, error) {
+	resp, err := c.request(ctx, "GET", fmt.Sprintf("/workflows/%s", url.PathEscape(workflowID)), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		Workflow Workflow `json:"workflow"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflow: %w", err)
+	}
+
+	return result.Workflow, nil
+}
+
+// GetWorkflowNode retrieves a specific node of a workflow.
+func (c *Client) GetWorkflowNode(ctx context.Context, workflowID, nodeID string) (Workflow, error) {
+	path := fmt.Sprintf("/workflows/%s/nodes/%s", url.PathEscape(workflowID), url.PathEscape(nodeID))
+	resp, err := c.request(ctx, "GET", path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	// The route's OpenAPI schema names this field "workflow", but the handler sends "node".
+	var result struct {
+		Node Workflow `json:"node"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflow node: %w", err)
+	}
+
+	return result.Node, nil
 }

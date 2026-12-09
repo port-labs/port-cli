@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - `port api call --data` can read the request body from a file (`--data @body.json`) or from stdin (`--data -`), so large bodies no longer have to be passed as a command-line argument.
+- `port api workflows list` (with `--include-deleted`), `port api workflows get <workflow-id>` and `port api workflows nodes get <workflow-id> <node-id>` read workflows and their nodes from the CLI, with `--org` and `--format json|yaml`.
 
 ## 0.5.0
 
