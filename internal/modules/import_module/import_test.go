@@ -434,6 +434,204 @@ func TestImportPages_UpdateSendsNavFields(t *testing.T) {
 	}
 }
 
+func TestImportPages_ProtectedPageUpdatedWhenCreateNotAllowed(t *testing.T) {
+	var patchBody map[string]interface{}
+
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/pages" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok": false, "error": "page_type_not_allowed_for_creation",
+				"message": "Page type 'entity' cannot be created.",
+			})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/pages/serviceEntity" {
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "serviceEntity"}})
+			return
+		}
+		if r.Method == http.MethodPatch && r.URL.Path == "/pages/serviceEntity" {
+			json.NewDecoder(r.Body).Decode(&patchBody)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "page": patchBody})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	page := api.Page{
+		"identifier": "serviceEntity",
+		"type":       "entity",
+		"protected":  true,
+		"title":      "Service",
+		"icon":       "Microservice",
+		"after":      "$home",
+		"parent":     "catalog",
+		"widgets":    []interface{}{map[string]interface{}{"id": "w1", "type": "entity-info"}},
+	}
+
+	importer := NewImporter(client)
+	result := &Result{}
+	importer.importPages(context.Background(), []api.Page{page}, result)
+
+	if result.PagesUpdated != 1 {
+		t.Fatalf("expected protected page to be updated, got updated=%d created=%d errors=%v",
+			result.PagesUpdated, result.PagesCreated, importer.errors)
+	}
+	if widgets, _ := patchBody["widgets"].([]interface{}); len(widgets) != 1 {
+		t.Errorf("expected widgets in update body, got %v", patchBody["widgets"])
+	}
+	if patchBody["protected"] != nil || patchBody["type"] != nil {
+		t.Errorf("expected protected and type to be stripped from update, got %v", patchBody)
+	}
+	for _, field := range []string{"title", "icon", "after", "parent"} {
+		if _, exists := patchBody[field]; exists {
+			t.Errorf("expected only widgets in a protected page update, found %q in %v", field, patchBody)
+		}
+	}
+}
+
+func TestImportPages_FilterOnlyPageUpdateIsWarning(t *testing.T) {
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/pages" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": false, "error": "page_type_not_allowed_for_creation"})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/pages/$AuditLog" {
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "$AuditLog"}})
+			return
+		}
+		if r.Method == http.MethodPatch && r.URL.Path == "/pages/$AuditLog" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok": false, "error": "page_update_outside_filters_not_allowed",
+				"message": "Only table filter rules may be updated on page type audit-log",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	page := api.Page{"identifier": "$AuditLog", "type": "audit-log", "protected": true, "widgets": []interface{}{}}
+
+	importer := NewImporter(client)
+	result := &Result{}
+	importer.importPages(context.Background(), []api.Page{page}, result)
+
+	if importer.errors.HasErrors() {
+		t.Fatalf("expected no errors, got %v", importer.errors)
+	}
+	if len(result.Warnings) != 1 || result.Warnings[0].Type != "protected_resource" {
+		t.Errorf("expected one protected_resource warning, got %v", result.Warnings)
+	}
+}
+
+type pageResponse struct {
+	status int
+	body   map[string]interface{}
+}
+
+var (
+	pageAdditionalPropertyResponse = pageResponse{http.StatusUnprocessableEntity, map[string]interface{}{
+		"ok": false, "error": "invalid_request", "message": "must NOT have additional properties; additional property: title",
+	}}
+	// Protected page updates carry only widgets, so the rejected property is `widgets`.
+	pageWidgetsAdditionalPropertyResponse = pageResponse{http.StatusUnprocessableEntity, map[string]interface{}{
+		"ok": false, "error": "invalid_request", "message": "must NOT have additional properties; additional property: widgets",
+	}}
+	pageLayoutManagedResponse = pageResponse{http.StatusUnprocessableEntity, map[string]interface{}{
+		"ok": false, "error": "page_update_outside_filters_not_allowed",
+	}}
+	pageNotCreatableResponse = pageResponse{http.StatusUnprocessableEntity, map[string]interface{}{
+		"ok": false, "error": "page_type_not_allowed_for_creation",
+	}}
+)
+
+func TestImportPages_ProtectedPageRetryOutcomes(t *testing.T) {
+	tests := []struct {
+		name        string
+		posts       []pageResponse
+		patches     []pageResponse
+		wantUpdated int
+		wantWarning bool
+		wantError   bool
+	}{
+		{
+			name:        "layout-managed after an additional-property retry is a warning",
+			posts:       []pageResponse{pageNotCreatableResponse},
+			patches:     []pageResponse{pageWidgetsAdditionalPropertyResponse, pageLayoutManagedResponse},
+			wantWarning: true,
+		},
+		{
+			name:      "non-layout server error is an error",
+			posts:     []pageResponse{pageNotCreatableResponse},
+			patches:   []pageResponse{{http.StatusNotImplemented, map[string]interface{}{"ok": false, "error": "not_implemented"}}},
+			wantError: true,
+		},
+		{
+			name:        "create retry refused for a generated page falls back to update",
+			posts:       []pageResponse{pageAdditionalPropertyResponse, pageNotCreatableResponse},
+			wantUpdated: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			posts, patches := tt.posts, tt.patches
+			next := func(queue *[]pageResponse) pageResponse {
+				mu.Lock()
+				defer mu.Unlock()
+				if len(*queue) == 0 {
+					return pageResponse{http.StatusOK, map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "serviceEntity"}}}
+				}
+				resp := (*queue)[0]
+				*queue = (*queue)[1:]
+				return resp
+			}
+			_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if authHandler(w, r) {
+					return
+				}
+				var resp pageResponse
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/pages":
+					resp = next(&posts)
+				case r.Method == http.MethodPatch && r.URL.Path == "/pages/serviceEntity":
+					resp = next(&patches)
+				case r.Method == http.MethodGet && r.URL.Path == "/pages/serviceEntity":
+					resp = pageResponse{http.StatusOK, map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "serviceEntity"}}}
+				default:
+					http.NotFound(w, r)
+					return
+				}
+				w.WriteHeader(resp.status)
+				json.NewEncoder(w).Encode(resp.body)
+			})
+
+			page := api.Page{"identifier": "serviceEntity", "type": "entity", "title": "Service", "protected": true, "widgets": []interface{}{}}
+			importer := NewImporter(client)
+			result := &Result{}
+			importer.importPages(context.Background(), []api.Page{page}, result)
+
+			if result.PagesUpdated != tt.wantUpdated {
+				t.Errorf("expected %d pages updated, got %d", tt.wantUpdated, result.PagesUpdated)
+			}
+			if got := len(result.Warnings) == 1 && result.Warnings[0].Type == "protected_resource"; got != tt.wantWarning {
+				t.Errorf("expected warning=%v, got %v", tt.wantWarning, result.Warnings)
+			}
+			if got := importer.errors.HasErrors(); got != tt.wantError {
+				t.Errorf("expected error=%v, got %v", tt.wantError, importer.errors)
+			}
+		})
+	}
+}
+
 // TestImportPages_UpdateFallsBackWithoutAfterWhenSiblingMissing verifies that when
 // Port rejects a page update because the `after` sibling is missing, we retry
 // without only the `after` field while preserving parent placement.

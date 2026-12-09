@@ -1626,6 +1626,181 @@ func TestImportToTarget_PageCreateConflictFallsBackToUpdate(t *testing.T) {
 	}
 }
 
+func TestImportToTarget_ProtectedPageLayoutManagedIsWarning(t *testing.T) {
+	var mu sync.Mutex
+	var patched []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.Method == http.MethodPatch && r.URL.Path == "/pages/serviceEntity":
+			mu.Lock()
+			patched = append(patched, "serviceEntity")
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "serviceEntity"}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/pages/$AuditLog":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": false, "error": "page_update_outside_filters_not_allowed"})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	m := &Module{
+		targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL}),
+	}
+	data := &export.Data{
+		Pages: []api.Page{
+			{"identifier": "serviceEntity", "type": "entity", "protected": true, "widgets": []interface{}{map[string]interface{}{"type": "table-entities-explorer"}}},
+			{"identifier": "$AuditLog", "type": "audit-log", "protected": true, "widgets": []interface{}{map[string]interface{}{"type": "table-audit-log"}}},
+		},
+		BlueprintPermissions: map[string]api.Permissions{},
+		ActionPermissions:    map[string]api.Permissions{},
+		PagePermissions:      map[string]api.Permissions{},
+	}
+	diff := &import_module.DiffResult{PagesToUpdate: data.Pages}
+
+	result, err := m.importToTarget(context.Background(), data, diff, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Errors) != 0 {
+		t.Errorf("expected no errors, got %v", result.Errors)
+	}
+	if result.PagesUpdated != 1 || strings.Join(patched, ",") != "serviceEntity" {
+		t.Errorf("expected serviceEntity to be updated, got %d updated, patched %v", result.PagesUpdated, patched)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "$AuditLog") {
+		t.Errorf("expected one warning for $AuditLog, got %v", result.Warnings)
+	}
+}
+
+func TestImportToTarget_ProtectedPageUpdateSendsOnlyWidgets(t *testing.T) {
+	var mu sync.Mutex
+	var body map[string]interface{}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.Method == http.MethodPatch && r.URL.Path == "/pages/serviceEntity":
+			mu.Lock()
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "serviceEntity"}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	m := &Module{
+		targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL}),
+	}
+	page := api.Page{
+		"identifier": "serviceEntity", "type": "entity", "protected": true,
+		"title": "Service", "icon": "Microservice", "after": "$home", "parent": "catalog",
+		"widgets": []interface{}{map[string]interface{}{"type": "table-entities-explorer"}},
+	}
+	data := &export.Data{
+		Pages:                []api.Page{page},
+		BlueprintPermissions: map[string]api.Permissions{},
+		ActionPermissions:    map[string]api.Permissions{},
+		PagePermissions:      map[string]api.Permissions{},
+	}
+	result, err := m.importToTarget(context.Background(), data, &import_module.DiffResult{PagesToUpdate: data.Pages}, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.PagesUpdated != 1 {
+		t.Fatalf("expected the page to be updated, got %d (errors %v)", result.PagesUpdated, result.Errors)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if widgets, _ := body["widgets"].([]interface{}); len(widgets) != 1 {
+		t.Errorf("expected widgets in the update body, got %v", body)
+	}
+	for _, field := range []string{"title", "icon", "after", "parent"} {
+		if _, exists := body[field]; exists {
+			t.Errorf("expected only widgets in a protected page update, found %q in %v", field, body)
+		}
+	}
+}
+
+func TestImportToTarget_ProtectedPageRetryOutcomes(t *testing.T) {
+	additionalProperty := map[string]interface{}{"ok": false, "error": "invalid_request", "message": "must NOT have additional properties"}
+	layoutManaged := map[string]interface{}{"ok": false, "error": "page_update_outside_filters_not_allowed"}
+	notCreatable := map[string]interface{}{"ok": false, "error": "page_type_not_allowed_for_creation"}
+	tests := []struct {
+		name        string
+		create      bool
+		posts       []map[string]interface{}
+		patches     []map[string]interface{}
+		patchStatus int
+		wantUpdated int
+		wantWarning bool
+		wantError   bool
+	}{
+		{name: "layout-managed after the no-nav retry is a warning", patches: []map[string]interface{}{additionalProperty, layoutManaged}, patchStatus: http.StatusUnprocessableEntity, wantWarning: true},
+		{name: "non-layout server error is an error", patches: []map[string]interface{}{{"ok": false, "error": "not_implemented"}}, patchStatus: http.StatusNotImplemented, wantError: true},
+		{name: "create refused for a generated page falls back to update", create: true, posts: []map[string]interface{}{notCreatable}, wantUpdated: 1},
+		{name: "create refused after the no-nav retry falls back to update", create: true, posts: []map[string]interface{}{additionalProperty, notCreatable}, wantUpdated: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			posts, patches := tt.posts, tt.patches
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.URL.Path == "/auth/access_token":
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+				case r.Method == http.MethodPost && r.URL.Path == "/pages" && len(posts) > 0:
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					json.NewEncoder(w).Encode(posts[0])
+					posts = posts[1:]
+				case r.Method == http.MethodPatch && r.URL.Path == "/pages/serviceEntity" && len(patches) > 0:
+					w.WriteHeader(tt.patchStatus)
+					json.NewEncoder(w).Encode(patches[0])
+					patches = patches[1:]
+				default:
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "serviceEntity"}})
+				}
+			}))
+			defer server.Close()
+
+			m := &Module{targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+			data := &export.Data{
+				Pages:                []api.Page{{"identifier": "serviceEntity", "type": "entity", "protected": true, "widgets": []interface{}{}}},
+				BlueprintPermissions: map[string]api.Permissions{},
+				ActionPermissions:    map[string]api.Permissions{},
+				PagePermissions:      map[string]api.Permissions{},
+			}
+			diff := &import_module.DiffResult{PagesToUpdate: data.Pages}
+			if tt.create {
+				diff = &import_module.DiffResult{PagesToCreate: data.Pages}
+			}
+
+			result, err := m.importToTarget(context.Background(), data, diff, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.PagesUpdated != tt.wantUpdated {
+				t.Errorf("expected %d pages updated, got %d", tt.wantUpdated, result.PagesUpdated)
+			}
+			if got := len(result.Warnings) == 1 && strings.Contains(result.Warnings[0], "serviceEntity"); got != tt.wantWarning {
+				t.Errorf("expected warning=%v, got %v", tt.wantWarning, result.Warnings)
+			}
+			if got := len(result.Errors) > 0; got != tt.wantError {
+				t.Errorf("expected error=%v, got %v", tt.wantError, result.Errors)
+			}
+		})
+	}
+}
+
 func TestImportToTarget_FailedAggPropsRetried(t *testing.T) {
 	var mu sync.Mutex
 	aggAttempts := make(map[string]int)
