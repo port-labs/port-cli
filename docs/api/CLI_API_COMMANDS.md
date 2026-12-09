@@ -27,6 +27,7 @@ port api entities delete <blueprint> <entity>  # Delete
 port api workflows list [--include-deleted]      # List all
 port api workflows get <id>                      # Get one
 port api workflows nodes get <id> <node-id>      # Get one node of a workflow
+port api workflows triggers list [--blueprint <id> --entity <id>] [--include-non-executable]  # List self-service triggers
 ```
 
 ### Common Flags
@@ -47,7 +48,7 @@ port api <resource> <action> [arguments] [flags]
 
 ### Workflows
 
-The workflow commands print the resource itself (an array for `list`, an object for `get` and `nodes get`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix.
+The workflow commands print the resource itself (an array for `list` and `triggers list`, an object for `get` and `nodes get`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix.
 
 #### List all workflows
 ```bash
@@ -84,6 +85,25 @@ port api workflows nodes get <workflow-id> <node-id> [--org <org-name>] [--forma
 ```bash
 port api workflows nodes get my_workflow my_node
 port api workflows nodes get my_workflow my_node --format yaml
+```
+
+#### List self-service workflow triggers
+```bash
+port api workflows triggers list [--blueprint <blueprint-id> --entity <entity-id>] [--include-non-executable] [--org <org-name>] [--format json|yaml]
+```
+
+Lists the self-service workflow triggers you can run. Each trigger carries its workflow's `workflowIdentifier`, `workflowTitle`, `workflowIcon`, `workflowDescription` and `workflowCategory`.
+
+`--blueprint` and `--entity` go together and list only the triggers relevant to that entity.
+
+`--include-non-executable` also lists the triggers you can't run; each trigger then has `permitted`.
+
+**Example:**
+```bash
+port api workflows triggers list
+port api workflows triggers list --blueprint service --entity payments
+port api workflows triggers list --include-non-executable
+port api workflows triggers list --format yaml
 ```
 
 ### Blueprints

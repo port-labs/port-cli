@@ -79,6 +79,8 @@ const (
 	workflowListBody = `{"ok":true,"workflows":[{"identifier":"wf_one","title":"One"},{"identifier":"wf_two","title":"Two"}]}`
 	workflowBody     = `{"ok":true,"workflow":{"identifier":"my_workflow","title":"My workflow","nodes":[{"identifier":"my_node"}]}}`
 	workflowNodeBody = `{"ok":true,"node":{"identifier":"my_node","title":"My node","config":{"type":"SELF_SERVE_TRIGGER"}}}`
+	triggerListBody  = `{"ok":true,"triggers":[{"identifier":"trigger","config":{"type":"SELF_SERVE_TRIGGER"},"workflowIdentifier":"wf_one","workflowTitle":"One","workflowIcon":"Rocket","workflowDescription":"Deploys","workflowCategory":"Ops"}]}`
+	triggerListJSON  = `[{"identifier":"trigger","config":{"type":"SELF_SERVE_TRIGGER"},"workflowIdentifier":"wf_one","workflowTitle":"One","workflowIcon":"Rocket","workflowDescription":"Deploys","workflowCategory":"Ops"}]`
 )
 
 func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
@@ -129,6 +131,38 @@ func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
 			wantPath:  "/workflows/my_workflow/nodes/my_node",
 			wantQuery: url.Values{},
 			wantJSON:  `{"identifier":"my_node","title":"My node","config":{"type":"SELF_SERVE_TRIGGER"}}`,
+		},
+		{
+			name:      "triggers list",
+			args:      []string{"workflows", "triggers", "list"},
+			response:  triggerListBody,
+			wantPath:  "/workflows/self-service-triggers",
+			wantQuery: url.Values{},
+			wantJSON:  triggerListJSON,
+		},
+		{
+			name:      "triggers list for an entity",
+			args:      []string{"workflows", "triggers", "list", "--blueprint", "svc", "--entity", "api"},
+			response:  triggerListBody,
+			wantPath:  "/workflows/self-service-triggers",
+			wantQuery: url.Values{"blueprintIdentifier": {"svc"}, "entityIdentifier": {"api"}},
+			wantJSON:  triggerListJSON,
+		},
+		{
+			name:      "triggers list include non-executable",
+			args:      []string{"workflows", "triggers", "list", "--include-non-executable"},
+			response:  `{"ok":true,"triggers":[{"identifier":"trigger","workflowIdentifier":"wf_one","permitted":false}]}`,
+			wantPath:  "/workflows/self-service-triggers",
+			wantQuery: url.Values{"includeNonExecutable": {"true"}},
+			wantJSON:  `[{"identifier":"trigger","workflowIdentifier":"wf_one","permitted":false}]`,
+		},
+		{
+			name:      "triggers list empty",
+			args:      []string{"workflows", "triggers", "list"},
+			response:  `{"ok":true,"triggers":[]}`,
+			wantPath:  "/workflows/self-service-triggers",
+			wantQuery: url.Values{},
+			wantJSON:  `[]`,
 		},
 	}
 
@@ -184,6 +218,7 @@ func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
 		{"list forbidden", []string{"workflows", "list"}, http.StatusForbidden, forbidden, "failed to list workflows", "You do not have permission to read workflows"},
 		{"get not found", []string{"workflows", "get", "x"}, http.StatusNotFound, notFound, "failed to get workflow", `Workflow with identifier \"x\" was not found`},
 		{"get forbidden", []string{"workflows", "get", "x"}, http.StatusForbidden, forbidden, "failed to get workflow", "You do not have permission to read workflows"},
+		{"triggers list forbidden", []string{"workflows", "triggers", "list"}, http.StatusForbidden, forbidden, "failed to list workflow triggers", "You do not have permission to read workflows"},
 		{"nodes get not found", []string{"workflows", "nodes", "get", "x", "y"}, http.StatusNotFound, notFound, "failed to get workflow node", `Workflow with identifier \"x\" was not found`},
 	}
 
@@ -200,6 +235,39 @@ func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantMessage) {
 				t.Errorf("expected error to contain API message %q, got %v", tt.wantMessage, err)
+			}
+			if out != "" {
+				t.Errorf("expected nothing on stdout, got %q", out)
+			}
+		})
+	}
+}
+
+func TestWorkflowsReadCommands_FailOnMissingEnvelopeField(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		wantContext string
+		wantField   string
+	}{
+		{"triggers list", []string{"workflows", "triggers", "list"}, "failed to list workflow triggers", `"triggers"`},
+		{"get", []string{"workflows", "get", "x"}, "failed to get workflow", `"workflow"`},
+		{"nodes get", []string{"workflows", "nodes", "get", "x", "y"}, "failed to get workflow node", `"node"`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, _ := newWorkflowTestServer(t, http.StatusOK, `{"ok":true}`)
+
+			out, err := runAPICommand(t, server, tt.args...)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tt.wantContext) {
+				t.Errorf("expected error to contain %q, got %v", tt.wantContext, err)
+			}
+			if !strings.Contains(err.Error(), tt.wantField) {
+				t.Errorf("expected error to name the field %s, got %v", tt.wantField, err)
 			}
 			if out != "" {
 				t.Errorf("expected nothing on stdout, got %q", out)
@@ -252,6 +320,9 @@ func TestWorkflowsCommands_RejectWrongArgumentCount(t *testing.T) {
 		{"get with two ids", []string{"workflows", "get", "a", "b"}},
 		{"nodes get with one id", []string{"workflows", "nodes", "get", "a"}},
 		{"nodes get without ids", []string{"workflows", "nodes", "get"}},
+		{"triggers list with an argument", []string{"workflows", "triggers", "list", "a"}},
+		{"triggers list blueprint without entity", []string{"workflows", "triggers", "list", "--blueprint", "svc"}},
+		{"triggers list entity without blueprint", []string{"workflows", "triggers", "list", "--entity", "api"}},
 	}
 
 	for _, tt := range tests {
