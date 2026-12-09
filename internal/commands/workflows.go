@@ -49,9 +49,16 @@ func registerWorkflowsGroup() *cobra.Command {
 	}
 	nodesCmd.AddCommand(registerWorkflowNodeGet())
 
+	triggersCmd := &cobra.Command{
+		Use:   "triggers",
+		Short: "Workflow trigger operations",
+	}
+	triggersCmd.AddCommand(registerWorkflowTriggerList())
+
 	workflowsCmd.AddCommand(registerWorkflowList())
 	workflowsCmd.AddCommand(registerWorkflowGet())
 	workflowsCmd.AddCommand(nodesCmd)
+	workflowsCmd.AddCommand(triggersCmd)
 
 	return workflowsCmd
 }
@@ -168,6 +175,61 @@ port api workflows nodes get my_workflow my_node --org my-org`,
 		},
 	}
 
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// registerWorkflowTriggerList registers the workflow triggers list command.
+func registerWorkflowTriggerList() *cobra.Command {
+	var org, format, blueprint, entity string
+	var includeNonExecutable bool
+
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List the self-service workflow triggers you can run",
+		Args:  cobra.NoArgs,
+		Example: ` # list the self-service triggers you can run
+port api workflows triggers list
+
+# list the triggers you can run on one entity
+port api workflows triggers list --blueprint service --entity payments
+
+# also list the triggers you can't run, each with "permitted"
+port api workflows triggers list --include-non-executable
+
+# print as YAML
+port api workflows triggers list --format yaml
+
+# list the triggers of another organization
+port api workflows triggers list --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			var entityFilter *api.WorkflowTriggerEntityFilter
+			if blueprint != "" {
+				entityFilter = &api.WorkflowTriggerEntityFilter{BlueprintIdentifier: blueprint, EntityIdentifier: entity}
+			}
+
+			result, err := client.GetWorkflowSelfServiceTriggers(cmd.Context(), entityFilter, includeNonExecutable)
+			if err != nil {
+				return fmt.Errorf("failed to list workflow triggers: %w", err)
+			}
+
+			return formatOutput(result, format)
+		},
+	}
+
+	cmd.Flags().StringVar(&blueprint, "blueprint", "", "Blueprint of the entity to list triggers for (requires --entity)")
+	cmd.Flags().StringVar(&entity, "entity", "", "Entity to list triggers for (requires --blueprint)")
+	// The API ignores one of the two identifiers without the other.
+	cmd.MarkFlagsRequiredTogether("blueprint", "entity")
+	cmd.Flags().BoolVar(&includeNonExecutable, "include-non-executable", false, "Also list the triggers you can't run, each with \"permitted\"")
 	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
 

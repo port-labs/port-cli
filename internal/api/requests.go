@@ -1450,6 +1450,9 @@ func (c *Client) GetWorkflow(ctx context.Context, workflowID string) (Workflow, 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to decode workflow: %w", err)
 	}
+	if result.Workflow == nil {
+		return nil, missingFieldError("workflow")
+	}
 
 	return result.Workflow, nil
 }
@@ -1470,6 +1473,56 @@ func (c *Client) GetWorkflowNode(ctx context.Context, workflowID, nodeID string)
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to decode workflow node: %w", err)
 	}
+	if result.Node == nil {
+		return nil, missingFieldError("node")
+	}
 
 	return result.Node, nil
+}
+
+// missingFieldError reports a successful response whose body lacks the field that holds the result.
+func missingFieldError(field string) error {
+	return fmt.Errorf("response has no %q field", field)
+}
+
+// WorkflowTrigger represents a self-service workflow trigger: the trigger node plus its workflow's
+// identifier, title, icon, description and category.
+type WorkflowTrigger map[string]interface{}
+
+// WorkflowTriggerEntityFilter scopes self-service workflow triggers to one entity.
+type WorkflowTriggerEntityFilter struct {
+	BlueprintIdentifier string
+	EntityIdentifier    string
+}
+
+// GetWorkflowSelfServiceTriggers retrieves the self-service workflow triggers the caller can run,
+// only those relevant to one entity when entity is not nil, and also the ones the caller can't run
+// (marked by "permitted") when includeNonExecutable is true.
+func (c *Client) GetWorkflowSelfServiceTriggers(ctx context.Context, entity *WorkflowTriggerEntityFilter, includeNonExecutable bool) ([]WorkflowTrigger, error) {
+	params := map[string]string{}
+	if entity != nil {
+		params["blueprintIdentifier"] = entity.BlueprintIdentifier
+		params["entityIdentifier"] = entity.EntityIdentifier
+	}
+	if includeNonExecutable {
+		params["includeNonExecutable"] = "true"
+	}
+	resp, err := c.request(ctx, "GET", "/workflows/self-service-triggers", nil, params)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		Triggers []WorkflowTrigger `json:"triggers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflow triggers: %w", err)
+	}
+	// An empty array decodes to a non-nil slice; only an absent or null field leaves it nil.
+	if result.Triggers == nil {
+		return nil, missingFieldError("triggers")
+	}
+
+	return result.Triggers, nil
 }
