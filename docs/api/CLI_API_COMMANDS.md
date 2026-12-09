@@ -22,6 +22,13 @@ port api entities update <blueprint> <entity> --data <file>  # Update
 port api entities delete <blueprint> <entity>  # Delete
 ```
 
+### Workflows
+```bash
+port api workflows list [--include-deleted]      # List all
+port api workflows get <id>                      # Get one
+port api workflows nodes get <id> <node-id>      # Get one node of a workflow
+```
+
 ### Common Flags
 - `--org <name>` - Organization name
 - `--format json|yaml` - Output format
@@ -37,6 +44,47 @@ port api <resource> <action> [arguments] [flags]
 ```
 
 ## Available Commands
+
+### Workflows
+
+The workflow commands print the resource itself (an array for `list`, an object for `get` and `nodes get`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix.
+
+#### List all workflows
+```bash
+port api workflows list [--include-deleted] [--org <org-name>] [--format json|yaml]
+```
+
+`--include-deleted` also lists deleted workflows.
+
+**Example:**
+```bash
+port api workflows list
+port api workflows list --include-deleted
+port api workflows list --format yaml
+port api workflows list --org production
+```
+
+#### Get a specific workflow
+```bash
+port api workflows get <workflow-id> [--org <org-name>] [--format json|yaml]
+```
+
+**Example:**
+```bash
+port api workflows get my_workflow
+port api workflows get my_workflow --format yaml
+```
+
+#### Get a specific workflow node
+```bash
+port api workflows nodes get <workflow-id> <node-id> [--org <org-name>] [--format json|yaml]
+```
+
+**Example:**
+```bash
+port api workflows nodes get my_workflow my_node
+port api workflows nodes get my_workflow my_node --format yaml
+```
 
 ### Blueprints
 

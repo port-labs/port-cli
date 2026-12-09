@@ -223,6 +223,7 @@ func RegisterAPI(rootCmd *cobra.Command) {
 	apiCmd.AddCommand(agentsCmd)
 	apiCmd.AddCommand(aiCmd)
 	apiCmd.AddCommand(actionRunsCmd)
+	apiCmd.AddCommand(registerWorkflowsGroup())
 	apiCmd.AddCommand(webhooksCmd)
 	apiCmd.AddCommand(auditCmd)
 
