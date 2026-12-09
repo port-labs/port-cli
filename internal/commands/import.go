@@ -246,38 +246,7 @@ Use --include to selectively import specific resource types.`,
 
 			// Output in JSON format if requested
 			if outputFormat == "json" {
-				jsonData := map[string]interface{}{
-					"success":                       result.Success,
-					"message":                       result.Message,
-					"blueprints_created":            result.BlueprintsCreated,
-					"blueprints_updated":            result.BlueprintsUpdated,
-					"entities_created":              result.EntitiesCreated,
-					"entities_updated":              result.EntitiesUpdated,
-					"scorecards_created":            result.ScorecardsCreated,
-					"scorecards_updated":            result.ScorecardsUpdated,
-					"actions_created":               result.ActionsCreated,
-					"actions_updated":               result.ActionsUpdated,
-					"teams_created":                 result.TeamsCreated,
-					"teams_updated":                 result.TeamsUpdated,
-					"users_created":                 result.UsersCreated,
-					"users_updated":                 result.UsersUpdated,
-					"pages_created":                 result.PagesCreated,
-					"pages_updated":                 result.PagesUpdated,
-					"integrations_updated":          result.IntegrationsUpdated,
-					"blueprint_permissions_updated": result.BlueprintPermissionsUpdated,
-					"action_permissions_updated":    result.ActionPermissionsUpdated,
-					"page_permissions_updated":      result.PagePermissionsUpdated,
-				}
-				if len(result.Errors) > 0 {
-					jsonData["errors"] = result.Errors
-				}
-				if result.IgnoredRuleResultTargetRelationCount > 0 {
-					jsonData["ignored_rule_result_target_relations_count"] = result.IgnoredRuleResultTargetRelationCount
-					jsonData["ignored_rule_result_target_relation_keys"] = result.IgnoredRuleResultTargetRelationKeys
-				}
-				if showPagesPipeline && len(result.SidebarPipeline) > 0 {
-					jsonData["sidebar_pipeline"] = result.SidebarPipeline
-				}
+				jsonData := importResultJSON(result, showPagesPipeline)
 				output.PrintJSON(jsonData)
 				if !result.Success {
 					return fmt.Errorf("import completed with errors")
@@ -461,4 +430,44 @@ Use --include to selectively import specific resource types.`,
 	importCmd.Flags().StringArrayVar(&onError, "on-error", nil, "Handle a Port API error type (repeatable, e.g. forbidden_format_change=ignore-property or forbidden_format_change=recreate-property)")
 
 	rootCmd.AddCommand(importCmd)
+}
+
+// importResultJSON builds the --output-format json body of a finished import.
+func importResultJSON(result *import_module.Result, showPagesPipeline bool) map[string]interface{} {
+	jsonData := map[string]interface{}{
+		"success":                       result.Success,
+		"message":                       result.Message,
+		"blueprints_created":            result.BlueprintsCreated,
+		"blueprints_updated":            result.BlueprintsUpdated,
+		"entities_created":              result.EntitiesCreated,
+		"entities_updated":              result.EntitiesUpdated,
+		"scorecards_created":            result.ScorecardsCreated,
+		"scorecards_updated":            result.ScorecardsUpdated,
+		"actions_created":               result.ActionsCreated,
+		"actions_updated":               result.ActionsUpdated,
+		"teams_created":                 result.TeamsCreated,
+		"teams_updated":                 result.TeamsUpdated,
+		"users_created":                 result.UsersCreated,
+		"users_updated":                 result.UsersUpdated,
+		"pages_created":                 result.PagesCreated,
+		"pages_updated":                 result.PagesUpdated,
+		"integrations_updated":          result.IntegrationsUpdated,
+		"blueprint_permissions_updated": result.BlueprintPermissionsUpdated,
+		"action_permissions_updated":    result.ActionPermissionsUpdated,
+		"page_permissions_updated":      result.PagePermissionsUpdated,
+	}
+	if len(result.Errors) > 0 {
+		jsonData["errors"] = result.Errors
+	}
+	if result.IgnoredRuleResultTargetRelationCount > 0 {
+		jsonData["ignored_rule_result_target_relations_count"] = result.IgnoredRuleResultTargetRelationCount
+		jsonData["ignored_rule_result_target_relation_keys"] = result.IgnoredRuleResultTargetRelationKeys
+	}
+	if showPagesPipeline && len(result.SidebarPipeline) > 0 {
+		jsonData["sidebar_pipeline"] = result.SidebarPipeline
+	}
+	if len(result.Warnings) > 0 {
+		jsonData["warnings"] = result.Warnings
+	}
+	return jsonData
 }

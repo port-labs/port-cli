@@ -62,9 +62,9 @@ type Options struct {
 
 // ValidationWarning represents a pre-import validation warning.
 type ValidationWarning struct {
-	Type    string // "cycle", "missing_dependency", "protected_resource", "orphaned_permission_field"
-	Message string
-	Details []string
+	Type    string   `json:"type"` // "cycle", "missing_dependency", "protected_resource", "orphaned_permission_field"
+	Message string   `json:"message"`
+	Details []string `json:"details,omitempty"`
 }
 
 // Result represents the result of an import operation.
@@ -154,6 +154,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(data, diffResult, opts)
+		result.Warnings = append(result.Warnings, diffResult.Warnings...)
 		if streamEntities {
 			importer := NewImporter(m.client)
 			if opts.ProgressCallback != nil {
@@ -183,6 +184,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("import failed: %w", err)
 	}
+	result.Warnings = append(result.Warnings, diffResult.Warnings...)
 	if streamEntities {
 		if err := importer.ImportEntitiesFromStream(ctx, opts.InputPath, opts, result, false); err != nil {
 			return nil, fmt.Errorf("streaming entity import failed: %w", err)
@@ -1716,6 +1718,31 @@ func IsAdditionalPropertyError(err error) bool {
 	return isAdditionalPropertyError(err)
 }
 
+// ProtectedPageWidgetsOnly narrows an update body to the page identifier and widgets when
+// source is a protected (Port-generated) page; other pages are returned unchanged.
+func ProtectedPageWidgetsOnly(source, update api.Page) api.Page {
+	if protected, _ := source["protected"].(bool); !protected {
+		return update
+	}
+	narrowed := api.Page{"identifier": update["identifier"]}
+	if widgets, ok := update["widgets"]; ok {
+		narrowed["widgets"] = widgets
+	}
+	return narrowed
+}
+
+// IsPageLayoutManagedError returns true when Port rejects a page update because it
+// only allows table filter changes on that generated page (e.g. $AuditLog).
+func IsPageLayoutManagedError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "page_update_outside_filters_not_allowed")
+}
+
+// IsPageTypeNotAllowedForCreationError returns true when Port refuses to create a page
+// it generates itself (e.g. entity pages); such pages can only be updated.
+func IsPageTypeNotAllowedForCreationError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "page_type_not_allowed_for_creation")
+}
+
 // isInvalidPermissionsError returns true when the Port API rejects a permissions
 // PATCH because the payload references relations or properties that don't exist
 // on the target blueprint (e.g., orphaned scorecard relations on _rule_result).
@@ -2177,6 +2204,9 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 			delete(pageForUpdate, field)
 		}
 	}
+	// Port generates protected pages; only their widget customizations are migrated, so
+	// the target's own title, icon and sidebar placement are left alone.
+	pageForUpdate = ProtectedPageWidgetsOnly(page, pageForUpdate)
 	var (
 		createPosted api.Page
 		createdPage  api.Page
@@ -2185,6 +2215,18 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 
 	createPosted = pageForCreate
 	createdPage, err = i.client.CreatePage(ctx, createPosted)
+
+	pageUpdateFailed := func(err error) {
+		if IsPageLayoutManagedError(err) {
+			result.Warnings = append(result.Warnings, ValidationWarning{
+				Type:    "protected_resource",
+				Message: fmt.Sprintf("Page %s layout is managed by Port; only table filters can be changed", pageID),
+				Details: []string{pageID},
+			})
+			return
+		}
+		i.errors.Add(err, "page", pageID)
+	}
 
 	needsUpdate := false
 	i.mu.Lock()
@@ -2200,10 +2242,12 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 			i.mu.Unlock()
 			i.logPageCreateMismatch(ctx, pageID, pageForCreate, createPosted, createdPage)
 			return
-		} else if isConflictError(retryErr) {
+		} else if isConflictError(retryErr) || IsPageTypeNotAllowedForCreationError(retryErr) {
 			needsUpdate = true
+		} else {
+			i.errors.Add(retryErr, "page", pageID)
 		}
-	} else if isConflictError(err) {
+	} else if isConflictError(err) || IsPageTypeNotAllowedForCreationError(err) {
 		needsUpdate = true
 	} else if strings.Contains(err.Error(), "agentIdentifier") {
 		// Create failed with agentIdentifier — check if the page already exists.
@@ -2217,7 +2261,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 			}
 			_, updateErr := i.client.UpdatePage(ctx, pageID, pageWithoutWidgets)
 			if updateErr != nil {
-				i.errors.Add(updateErr, "page", pageID)
+				pageUpdateFailed(updateErr)
 			} else {
 				result.PagesUpdated++
 			}
@@ -2244,7 +2288,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 			if IsAfterItemNotInParent(updateErr) || extractAdditionalProperty(updateErr) != "" {
 				_, retryErr := i.retryUpdatePageWithNarrowFallbacks(ctx, pageID, pageForUpdate, updateErr)
 				if retryErr != nil {
-					i.errors.Add(retryErr, "page", pageID)
+					pageUpdateFailed(retryErr)
 				} else {
 					result.PagesUpdated++
 				}
@@ -2268,7 +2312,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 					}
 					_, lastErr := i.client.UpdatePage(ctx, pageID, pageWithoutWidgets)
 					if lastErr != nil {
-						i.errors.Add(lastErr, "page", pageID)
+						pageUpdateFailed(lastErr)
 					} else {
 						result.PagesUpdated++
 					}
@@ -2276,7 +2320,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 					result.PagesUpdated++
 				}
 			} else {
-				i.errors.Add(updateErr, "page", pageID)
+				pageUpdateFailed(updateErr)
 			}
 		} else {
 			result.PagesUpdated++
