@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
+	"time"
 )
 
 // Blueprint represents a Port blueprint.
@@ -1525,4 +1527,104 @@ func (c *Client) GetWorkflowSelfServiceTriggers(ctx context.Context, entity *Wor
 	}
 
 	return result.Triggers, nil
+}
+
+// WorkflowRun represents a run of a Port workflow.
+type WorkflowRun map[string]interface{}
+
+// WorkflowRunsQuery holds the filters for listing workflow runs; empty fields don't filter.
+type WorkflowRunsQuery struct {
+	WorkflowIdentifiers []string
+	Statuses            []string
+	Results             []string
+	Sources             []string
+	CreatedBy           string
+	CreatedAfter        time.Time
+	CreatedBefore       time.Time
+	ExcludeNodeRuns     bool
+}
+
+// values encodes the filters as query values, one repeated key per value of an array filter.
+func (q WorkflowRunsQuery) values() url.Values {
+	values := url.Values{}
+	for key, list := range map[string][]string{
+		"workflowIdentifiers": q.WorkflowIdentifiers,
+		"statuses":            q.Statuses,
+		"results":             q.Results,
+		"sources":             q.Sources,
+	} {
+		for _, v := range list {
+			values.Add(key, v)
+		}
+	}
+	if q.CreatedBy != "" {
+		values.Set("createdBy", q.CreatedBy)
+	}
+	// The API accepts only UTC date-times ("Z"), not offsets.
+	if !q.CreatedAfter.IsZero() {
+		values.Set("createdAfter", q.CreatedAfter.UTC().Format(time.RFC3339))
+	}
+	if !q.CreatedBefore.IsZero() {
+		values.Set("createdBefore", q.CreatedBefore.UTC().Format(time.RFC3339))
+	}
+	if q.ExcludeNodeRuns {
+		values.Set("excludeNodeRuns", "true")
+	}
+	return values
+}
+
+// WorkflowRunsPage is one page of workflow runs; Next is empty on the last page.
+type WorkflowRunsPage struct {
+	Runs []WorkflowRun
+	Next string
+}
+
+// GetWorkflowRuns retrieves one page of workflow runs, newest first: at most limit runs matching query,
+// continuing after the page that returned next when next is not empty.
+func (c *Client) GetWorkflowRuns(ctx context.Context, query WorkflowRunsQuery, limit int, next string) (WorkflowRunsPage, error) {
+	values := query.values()
+	values.Set("limit", strconv.Itoa(limit))
+	if next != "" {
+		values.Set("next", next)
+	}
+	resp, err := c.requestWithQuery(ctx, "GET", "/workflows/runs", nil, values)
+	if err != nil {
+		return WorkflowRunsPage{}, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		WorkflowRuns []WorkflowRun `json:"workflowRuns"`
+		Next         string        `json:"next"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return WorkflowRunsPage{}, fmt.Errorf("failed to decode workflow runs: %w", err)
+	}
+	// An empty array decodes to a non-nil slice; only an absent or null field leaves it nil.
+	if result.WorkflowRuns == nil {
+		return WorkflowRunsPage{}, missingFieldError("workflowRuns")
+	}
+
+	return WorkflowRunsPage{Runs: result.WorkflowRuns, Next: result.Next}, nil
+}
+
+// GetWorkflowRun retrieves a specific workflow run.
+func (c *Client) GetWorkflowRun(ctx context.Context, runID string) (WorkflowRun, error) {
+	resp, err := c.request(ctx, "GET", fmt.Sprintf("/workflows/runs/%s", url.PathEscape(runID)), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		WorkflowRun WorkflowRun `json:"workflowRun"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflow run: %w", err)
+	}
+	if result.WorkflowRun == nil {
+		return nil, missingFieldError("workflowRun")
+	}
+
+	return result.WorkflowRun, nil
 }

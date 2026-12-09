@@ -28,6 +28,8 @@ port api workflows list [--include-deleted]      # List all
 port api workflows get <id>                      # Get one
 port api workflows nodes get <id> <node-id>      # Get one node of a workflow
 port api workflows triggers list [--blueprint <id> --entity <id>] [--include-non-executable]  # List self-service triggers
+port api workflows runs list [filters] [--limit <n>]  # List runs, newest first
+port api workflows runs get <run-id>             # Get one run
 ```
 
 ### Common Flags
@@ -48,7 +50,7 @@ port api <resource> <action> [arguments] [flags]
 
 ### Workflows
 
-The workflow commands print the resource itself (an array for `list` and `triggers list`, an object for `get` and `nodes get`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix.
+The workflow commands print the resource itself (an array for `list`, `triggers list` and `runs list`, an object for `get`, `nodes get` and `runs get`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix.
 
 #### List all workflows
 ```bash
@@ -104,6 +106,44 @@ port api workflows triggers list
 port api workflows triggers list --blueprint service --entity payments
 port api workflows triggers list --include-non-executable
 port api workflows triggers list --format yaml
+```
+
+#### List workflow runs
+```bash
+port api workflows runs list [--workflow <id>] [--status <status>] [--result <result>] [--source <source>] [--created-by <user>] [--created-after <date-time>] [--created-before <date-time>] [--exclude-node-runs] [--limit <n>] [--org <org-name>] [--format json|yaml]
+```
+
+Lists workflow runs, newest first.
+
+- `--workflow`: only the runs of these workflows.
+- `--status`: `COMPLETED`, `IN_PROGRESS`, `CANCELLING` or `WAITING_FOR_INPUT`.
+- `--result`: `SUCCESS`, `FAILED` or `CANCELLED`.
+- `--source`: `UI`, `API`, `EVENT`, `TEST`, `MCP` or `WORKFLOW`.
+- `--created-by`: only the runs one user started.
+- `--created-after` / `--created-before`: RFC 3339 date-times, such as `2026-12-01T00:00:00Z`. A date-time with an offset is sent as the same instant in UTC.
+- `--exclude-node-runs`: leaves out each run's node runs.
+- `--limit`: the most runs to list (default 50). The command follows the API's `next` token across pages until it has that many runs or there are no more.
+
+`--workflow`, `--status`, `--result` and `--source` take several values, repeated (`--result FAILED --result CANCELLED`) or comma-separated (`--result FAILED,CANCELLED`). Invalid values are rejected before any request.
+
+**Example:**
+```bash
+port api workflows runs list
+port api workflows runs list --workflow deploy --result FAILED --created-after 2026-12-01T00:00:00Z
+port api workflows runs list --status WAITING_FOR_INPUT
+port api workflows runs list --limit 200 --exclude-node-runs
+port api workflows runs list --format yaml
+```
+
+#### Get a specific workflow run
+```bash
+port api workflows runs get <run-id> [--org <org-name>] [--format json|yaml]
+```
+
+**Example:**
+```bash
+port api workflows runs get wfr_0123456789abcdef
+port api workflows runs get wfr_0123456789abcdef --format yaml
 ```
 
 ### Blueprints

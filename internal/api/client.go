@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -165,6 +166,18 @@ func (c *Client) refreshToken(ctx context.Context) (string, error) {
 
 // request makes an authenticated request to the Port API.
 func (c *Client) request(ctx context.Context, method, path string, data any, params map[string]string) (*http.Response, error) {
+	var query url.Values
+	if params != nil {
+		query = url.Values{}
+		for k, v := range params {
+			query.Set(k, v)
+		}
+	}
+	return c.requestWithQuery(ctx, method, path, data, query)
+}
+
+// requestWithQuery makes an authenticated request to the Port API with a query whose keys may repeat.
+func (c *Client) requestWithQuery(ctx context.Context, method, path string, data any, query url.Values) (*http.Response, error) {
 	token, err := c.getToken(ctx)
 	if err != nil {
 		return nil, err
@@ -192,10 +205,10 @@ func (c *Client) request(ctx context.Context, method, path string, data any, par
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", useragent.String())
-		if params != nil {
+		if query != nil {
 			q := req.URL.Query()
-			for k, v := range params {
-				q.Set(k, v)
+			for k, v := range query {
+				q[k] = v
 			}
 			req.URL.RawQuery = q.Encode()
 		}
