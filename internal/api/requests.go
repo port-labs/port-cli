@@ -1654,3 +1654,49 @@ func (c *Client) GetWorkflowRunLogs(ctx context.Context, runID string) ([]Workfl
 
 	return result.Logs, nil
 }
+
+// TriggerWorkflowRun starts a run of a workflow with inputs, through triggerNode when it is set, and returns
+// the created run.
+func (c *Client) TriggerWorkflowRun(ctx context.Context, workflowID, triggerNode string, inputs map[string]any) (WorkflowRun, error) {
+	var query url.Values
+	if triggerNode != "" {
+		query = url.Values{"trigger_node": {triggerNode}}
+	}
+	if inputs == nil {
+		inputs = map[string]any{}
+	}
+	body := map[string]any{"inputs": inputs}
+	// Each POST that reaches the server starts a run, so a retry could start a duplicate.
+	resp, err := c.requestOnce(ctx, "POST", fmt.Sprintf("/workflows/%s/runs", url.PathEscape(workflowID)), body, query)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		WorkflowRun WorkflowRun `json:"workflowRun"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflow run: %w", err)
+	}
+	if result.WorkflowRun == nil {
+		return nil, missingFieldError("workflowRun")
+	}
+
+	return result.WorkflowRun, nil
+}
+
+// CancelWorkflowRun asks the API to cancel a workflow run; force fails its running nodes at once instead of
+// waiting for them.
+func (c *Client) CancelWorkflowRun(ctx context.Context, runID string, force bool) error {
+	var params map[string]string
+	// The API reads any non-empty force value, even "false", as true.
+	if force {
+		params = map[string]string{"force": "true"}
+	}
+	resp, err := c.request(ctx, "POST", fmt.Sprintf("/workflows/runs/%s/cancel", url.PathEscape(runID)), nil, params)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
