@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -22,6 +25,7 @@ type recordedRequest struct {
 	path        string
 	escapedPath string
 	query       url.Values
+	body        []byte
 }
 
 // newWorkflowTestServer answers /auth/access_token and replies to every other request with status and body,
@@ -34,7 +38,11 @@ func newWorkflowTestServer(t *testing.T, status int, body string) (*httptest.Ser
 			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
 			return
 		}
-		requests = append(requests, recordedRequest{method: r.Method, path: r.URL.Path, escapedPath: r.URL.EscapedPath(), query: r.URL.Query()})
+		reqBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		requests = append(requests, recordedRequest{method: r.Method, path: r.URL.Path, escapedPath: r.URL.EscapedPath(), query: r.URL.Query(), body: reqBody})
 		w.WriteHeader(status)
 		io.WriteString(w, body)
 	}))
@@ -68,11 +76,21 @@ func newPagedWorkflowRunsTestServer(t *testing.T, pages map[string]string) (*htt
 // runAPICommand executes "port api <args>" against server and returns what the command printed to stdout.
 func runAPICommand(t *testing.T, server *httptest.Server, args ...string) (string, error) {
 	t.Helper()
+	out, _, err := runAPICommandWithIO(t, server, strings.NewReader(""), args...)
+	return out, err
+}
 
+// runAPICommandWithIO executes "port api <args>" against server with stdin and returns what the command
+// printed to stdout and to stderr.
+func runAPICommandWithIO(t *testing.T, server *httptest.Server, stdin io.Reader, args ...string) (string, string, error) {
+	t.Helper()
+
+	var stderr bytes.Buffer
 	rootCmd := &cobra.Command{Use: "port", SilenceUsage: true, SilenceErrors: true}
 	RegisterAPI(rootCmd)
+	rootCmd.SetIn(stdin)
 	rootCmd.SetOut(io.Discard)
-	rootCmd.SetErr(io.Discard)
+	rootCmd.SetErr(&stderr)
 	rootCmd.SetArgs(append([]string{"api"}, args...))
 
 	ctx := WithGlobalFlags(context.Background(), GlobalFlags{
@@ -95,7 +113,7 @@ func runAPICommand(t *testing.T, server *httptest.Server, args ...string) (strin
 	if err != nil {
 		t.Fatalf("read stdout: %v", err)
 	}
-	return string(out), runErr
+	return string(out), stderr.String(), runErr
 }
 
 const (
@@ -271,10 +289,211 @@ func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
 	}
 }
 
-func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
+const triggeredRunBody = `{"ok":true,"workflowRun":{"identifier":"wfr_new","status":"IN_PROGRESS","nodeRuns":[]}}`
+
+// writeInputsFile writes content to a file in a temporary directory and returns its path.
+func writeInputsFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "inputs.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write inputs file: %v", err)
+	}
+	return path
+}
+
+func TestWorkflowRunsTriggerAndCancel_SendRequest(t *testing.T) {
+	inputsFile := writeInputsFile(t, `{"env":"prod","n":2}`)
+
+	tests := []struct {
+		name       string
+		args       []string
+		stdin      string
+		response   string
+		wantPath   string
+		wantQuery  url.Values
+		wantBody   string
+		wantJSON   string
+		wantStderr string
+	}{
+		{
+			name:      "trigger with inputs from a file",
+			args:      []string{"workflows", "runs", "trigger", "wf_a", "--inputs", inputsFile},
+			response:  triggeredRunBody,
+			wantPath:  "/workflows/wf_a/runs",
+			wantQuery: url.Values{},
+			wantBody:  `{"inputs":{"env":"prod","n":2}}`,
+			wantJSON:  `{"identifier":"wfr_new","status":"IN_PROGRESS","nodeRuns":[]}`,
+		},
+		{
+			name:      "trigger from a trigger node",
+			args:      []string{"workflows", "runs", "trigger", "wf_a", "--trigger-node", "t1"},
+			response:  triggeredRunBody,
+			wantPath:  "/workflows/wf_a/runs",
+			wantQuery: url.Values{"trigger_node": {"t1"}},
+			wantBody:  `{"inputs":{}}`,
+			wantJSON:  `{"identifier":"wfr_new","status":"IN_PROGRESS","nodeRuns":[]}`,
+		},
+		{
+			name:      "trigger without inputs sends empty inputs",
+			args:      []string{"workflows", "runs", "trigger", "wf_a"},
+			response:  triggeredRunBody,
+			wantPath:  "/workflows/wf_a/runs",
+			wantQuery: url.Values{},
+			wantBody:  `{"inputs":{}}`,
+			wantJSON:  `{"identifier":"wfr_new","status":"IN_PROGRESS","nodeRuns":[]}`,
+		},
+		{
+			name:      "trigger with inputs from stdin",
+			args:      []string{"workflows", "runs", "trigger", "wf_a", "--inputs", "-"},
+			stdin:     `{"from":"stdin"}`,
+			response:  triggeredRunBody,
+			wantPath:  "/workflows/wf_a/runs",
+			wantQuery: url.Values{},
+			wantBody:  `{"inputs":{"from":"stdin"}}`,
+			wantJSON:  `{"identifier":"wfr_new","status":"IN_PROGRESS","nodeRuns":[]}`,
+		},
+		{
+			name:       "cancel",
+			args:       []string{"workflows", "runs", "cancel", "wfr_x"},
+			response:   `{"ok":true}`,
+			wantPath:   "/workflows/runs/wfr_x/cancel",
+			wantQuery:  url.Values{},
+			wantStderr: "wfr_x",
+		},
+		{
+			name:       "cancel with force",
+			args:       []string{"workflows", "runs", "cancel", "wfr_x", "--force"},
+			response:   `{"ok":true}`,
+			wantPath:   "/workflows/runs/wfr_x/cancel",
+			wantQuery:  url.Values{"force": {"true"}},
+			wantStderr: "wfr_x",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newWorkflowTestServer(t, http.StatusCreated, tt.response)
+
+			out, stderr, err := runAPICommandWithIO(t, server, strings.NewReader(tt.stdin), tt.args...)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(*requests) != 1 {
+				t.Fatalf("expected 1 API request, got %d", len(*requests))
+			}
+			got := (*requests)[0]
+			if got.method != http.MethodPost {
+				t.Errorf("expected POST, got %q", got.method)
+			}
+			if got.path != tt.wantPath {
+				t.Errorf("expected path %q, got %q", tt.wantPath, got.path)
+			}
+			if !reflect.DeepEqual(got.query, tt.wantQuery) {
+				t.Errorf("expected query %v, got %v", tt.wantQuery, got.query)
+			}
+			if tt.wantBody == "" {
+				if len(got.body) != 0 {
+					t.Errorf("expected no request body, got %s", got.body)
+				}
+			} else {
+				assertJSONEqual(t, "request body", string(got.body), tt.wantBody)
+			}
+			if tt.wantJSON == "" {
+				if out != "" {
+					t.Errorf("expected nothing on stdout, got %q", out)
+				}
+			} else {
+				assertJSONEqual(t, "stdout", out, tt.wantJSON)
+			}
+			if !strings.Contains(stderr, tt.wantStderr) {
+				t.Errorf("expected stderr to contain %q, got %q", tt.wantStderr, stderr)
+			}
+		})
+	}
+}
+
+func TestWorkflowRunsTrigger_SendsOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		answer  func(w http.ResponseWriter)
+		wantErr string
+	}{
+		{
+			name: "retryable status",
+			answer: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				io.WriteString(w, `{"ok":false,"error":"unavailable","message":"Service unavailable"}`)
+			},
+			wantErr: "Service unavailable",
+		},
+		{
+			name: "network error",
+			answer: func(w http.ResponseWriter) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Errorf("hijack connection: %v", err)
+					return
+				}
+				conn.Close()
+			},
+			wantErr: "failed to execute request",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/auth/access_token" {
+					json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+					return
+				}
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+				}
+				tt.answer(w)
+			}))
+			t.Cleanup(server.Close)
+
+			out, err := runAPICommand(t, server, "workflows", "runs", "trigger", "wf_a")
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), "failed to trigger workflow run") || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("expected error to contain %q and %q, got %v", "failed to trigger workflow run", tt.wantErr, err)
+			}
+			if got := posts.Load(); got != 1 {
+				t.Errorf("expected exactly 1 POST, got %d", got)
+			}
+			if out != "" {
+				t.Errorf("expected nothing on stdout, got %q", out)
+			}
+		})
+	}
+}
+
+// assertJSONEqual fails the test when got and want don't hold the same JSON value.
+func assertJSONEqual(t *testing.T, what, got, want string) {
+	t.Helper()
+	var gotJSON, wantJSON any
+	if err := json.Unmarshal([]byte(got), &gotJSON); err != nil {
+		t.Fatalf("%s is not JSON: %v\n%s", what, err, got)
+	}
+	if err := json.Unmarshal([]byte(want), &wantJSON); err != nil {
+		t.Fatalf("bad expected JSON in test: %v", err)
+	}
+	if !reflect.DeepEqual(gotJSON, wantJSON) {
+		t.Errorf("expected %s %s, got %s", what, want, got)
+	}
+}
+
+func TestWorkflowsCommands_SurfaceAPIErrors(t *testing.T) {
 	notFound := `{"ok":false,"error":"not_found","message":"Workflow with identifier \"x\" was not found"}`
 	forbidden := `{"ok":false,"error":"forbidden","message":"You do not have permission to read workflows"}`
 	runNotFound := `{"ok":false,"error":"not_found","message":"Workflow run with identifier \"x\" was not found"}`
+	ambiguousTrigger := `{"ok":false,"error":"ambiguous_trigger_node","message":"This workflow has multiple trigger nodes. Specify the trigger node to execute using the \"trigger_node\" query parameter."}`
+	alreadyCompleted := `{"ok":false,"error":"workflow_run_already_completed","message":"Workflow run wfr_x is already completed"}`
 
 	tests := []struct {
 		name        string
@@ -292,6 +511,8 @@ func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
 		{"runs list forbidden", []string{"workflows", "runs", "list"}, http.StatusForbidden, forbidden, "failed to list workflow runs", "You do not have permission to read workflows"},
 		{"runs get not found", []string{"workflows", "runs", "get", "x"}, http.StatusNotFound, runNotFound, "failed to get workflow run", `Workflow run with identifier \"x\" was not found`},
 		{"runs logs not found", []string{"workflows", "runs", "logs", "x"}, http.StatusNotFound, runNotFound, "failed to get workflow run logs", `Workflow run with identifier \"x\" was not found`},
+		{"runs trigger several trigger nodes", []string{"workflows", "runs", "trigger", "x"}, http.StatusUnprocessableEntity, ambiguousTrigger, "failed to trigger workflow run", "This workflow has multiple trigger nodes"},
+		{"runs cancel already completed", []string{"workflows", "runs", "cancel", "wfr_x"}, http.StatusConflict, alreadyCompleted, "failed to cancel workflow run", "Workflow run wfr_x is already completed"},
 	}
 
 	for _, tt := range tests {
@@ -315,7 +536,7 @@ func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
 	}
 }
 
-func TestWorkflowsReadCommands_FailOnMissingEnvelopeField(t *testing.T) {
+func TestWorkflowsCommands_FailOnMissingEnvelopeField(t *testing.T) {
 	tests := []struct {
 		name        string
 		args        []string
@@ -328,6 +549,7 @@ func TestWorkflowsReadCommands_FailOnMissingEnvelopeField(t *testing.T) {
 		{"runs list", []string{"workflows", "runs", "list"}, "failed to list workflow runs", `"workflowRuns"`},
 		{"runs get", []string{"workflows", "runs", "get", "x"}, "failed to get workflow run", `"workflowRun"`},
 		{"runs logs", []string{"workflows", "runs", "logs", "x"}, "failed to get workflow run logs", `"logs"`},
+		{"runs trigger", []string{"workflows", "runs", "trigger", "x"}, "failed to trigger workflow run", `"workflowRun"`},
 	}
 
 	for _, tt := range tests {
@@ -381,6 +603,8 @@ func TestWorkflowsCommands_EscapeIdentifiersInPath(t *testing.T) {
 		{"get", []string{"workflows", "get", "a b/c"}, workflowBody, "/workflows/a%20b%2Fc"},
 		{"runs get", []string{"workflows", "runs", "get", "a b/c"}, runBody, "/workflows/runs/a%20b%2Fc"},
 		{"runs logs", []string{"workflows", "runs", "logs", "a b/c"}, runLogsBody, "/workflows/runs/a%20b%2Fc/logs"},
+		{"runs trigger", []string{"workflows", "runs", "trigger", "a b/c"}, triggeredRunBody, "/workflows/a%20b%2Fc/runs"},
+		{"runs cancel", []string{"workflows", "runs", "cancel", "a b/c"}, `{"ok":true}`, "/workflows/runs/a%20b%2Fc/cancel"},
 	}
 
 	for _, tt := range tests {
@@ -418,6 +642,10 @@ func TestWorkflowsCommands_RejectWrongArgumentCount(t *testing.T) {
 		{"runs get with two ids", []string{"workflows", "runs", "get", "a", "b"}},
 		{"runs logs without id", []string{"workflows", "runs", "logs"}},
 		{"runs logs with two ids", []string{"workflows", "runs", "logs", "a", "b"}},
+		{"runs trigger without id", []string{"workflows", "runs", "trigger"}},
+		{"runs trigger with two ids", []string{"workflows", "runs", "trigger", "a", "b"}},
+		{"runs cancel without id", []string{"workflows", "runs", "cancel"}},
+		{"runs cancel with two ids", []string{"workflows", "runs", "cancel", "a", "b"}},
 	}
 
 	for _, tt := range tests {
@@ -500,6 +728,11 @@ func TestWorkflowRunsList_SendFiltersAsQuery(t *testing.T) {
 }
 
 func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
+	trigger := []string{"workflows", "runs", "trigger", "wf_a"}
+	triggerWithInputs := func(content string) []string {
+		return append(slices.Clone(trigger), "--inputs", writeInputsFile(t, content))
+	}
+
 	tests := []struct {
 		name    string
 		args    []string
@@ -518,6 +751,14 @@ func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
 		{"runs list empty created-by", []string{"workflows", "runs", "list", "--created-by", ""}, []string{"--created-by", "must not be empty"}},
 		{"triggers list empty blueprint", []string{"workflows", "triggers", "list", "--blueprint", "", "--entity", "api"}, []string{"--blueprint"}},
 		{"triggers list empty entity", []string{"workflows", "triggers", "list", "--blueprint", "svc", "--entity", ""}, []string{"--entity"}},
+		{"runs trigger inputs array", triggerWithInputs(`[1]`), []string{"--inputs", "JSON object"}},
+		{"runs trigger inputs string", triggerWithInputs(`"x"`), []string{"--inputs", "JSON object"}},
+		{"runs trigger inputs null", triggerWithInputs(`null`), []string{"--inputs", "JSON object"}},
+		{"runs trigger inputs invalid JSON", triggerWithInputs(`{bad`), []string{"--inputs", "JSON object"}},
+		{"runs trigger inputs two objects", triggerWithInputs(`{"a":1}{"b":2}`), []string{"--inputs", "JSON object"}},
+		{"runs trigger inputs missing file", append(slices.Clone(trigger), "--inputs", filepath.Join(t.TempDir(), "missing.json")), []string{"--inputs", "missing.json"}},
+		{"runs trigger empty inputs", append(slices.Clone(trigger), "--inputs", ""), []string{"--inputs", "must not be empty"}},
+		{"runs trigger empty trigger node", append(slices.Clone(trigger), "--trigger-node", ""), []string{"--trigger-node", "must not be empty"}},
 	}
 
 	for _, tt := range tests {
