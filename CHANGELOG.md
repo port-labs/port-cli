@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - `port api workflows triggers list` lists the self-service workflow triggers you can run, optionally for one entity (`--blueprint` with `--entity`) and including the ones you can't run (`--include-non-executable`), with `--org` and `--format json|yaml`.
 - `port api workflows runs list` lists workflow runs newest first, filtered by workflow, status, result, source, creator and creation time (`--workflow`, `--status`, `--result`, `--source`, `--created-by`, `--created-after`, `--created-before`), optionally without node runs (`--exclude-node-runs`), following the API's `next` token up to `--limit` runs (default 50); `port api workflows runs get <run-id>` reads one run. Both take `--org` and `--format json|yaml`.
 - `port api workflows runs logs <run-id>` prints a workflow run's logs grouped by node run, with `--org` and `--format json|yaml`.
+- `port api workflows runs trigger <workflow-id>` starts a workflow run with inputs from a JSON file or stdin (`--inputs <file>|-`, `{}` without it) and an optional trigger node (`--trigger-node`), and prints the created run; it is sent once and never retried, so it can't start a duplicate run. `port api workflows runs cancel <run-id>` cancels a run (`--force` fails its running nodes at once). Both take `--org`; `trigger` takes `--format json|yaml`.
 
 ### Fixed
 

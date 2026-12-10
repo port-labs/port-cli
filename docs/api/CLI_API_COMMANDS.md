@@ -31,6 +31,8 @@ port api workflows triggers list [--blueprint <id> --entity <id>] [--include-non
 port api workflows runs list [filters] [--limit <n>]  # List runs, newest first
 port api workflows runs get <run-id>             # Get one run
 port api workflows runs logs <run-id>            # Get a run's logs, by node run
+port api workflows runs trigger <id> [--trigger-node <node-id>] [--inputs <file>|-]  # Start a run
+port api workflows runs cancel <run-id> [--force]  # Cancel a run
 ```
 
 ### Common Flags
@@ -51,7 +53,7 @@ port api <resource> <action> [arguments] [flags]
 
 ### Workflows
 
-The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix.
+The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs cancel` prints nothing on stdout and a confirmation on stderr.
 
 #### List all workflows
 ```bash
@@ -120,12 +122,12 @@ Lists workflow runs, newest first.
 - `--status`: `COMPLETED`, `IN_PROGRESS`, `CANCELLING` or `WAITING_FOR_INPUT`.
 - `--result`: `SUCCESS`, `FAILED` or `CANCELLED`.
 - `--source`: `UI`, `API`, `EVENT`, `TEST`, `MCP` or `WORKFLOW`.
-- `--created-by`: only the runs one user started.
+- `--created-by`: only the runs one user started. An empty value (`--created-by ""`) is rejected before any request.
 - `--created-after` / `--created-before`: RFC 3339 date-times, such as `2026-12-01T00:00:00Z`. Fractional seconds are kept (`2026-12-01T00:00:00.123Z`). A date-time with an offset is sent as the same instant in UTC.
 - `--exclude-node-runs`: leaves out each run's node runs.
 - `--limit`: the most runs to list (default 50). The command follows the API's `next` token across pages until it has that many runs or there are no more.
 
-`--workflow`, `--status`, `--result` and `--source` take several values, repeated (`--result FAILED --result CANCELLED`) or comma-separated (`--result FAILED,CANCELLED`). Invalid or empty values (`--workflow a,,b`, `--status ""`, `--created-by ""`) are rejected before any request.
+`--workflow`, `--status`, `--result` and `--source` take several values, repeated (`--result FAILED --result CANCELLED`) or comma-separated (`--result FAILED,CANCELLED`). Invalid or empty values (`--workflow a,,b`, `--status ""`) are rejected before any request.
 
 **Example:**
 ```bash
@@ -159,6 +161,40 @@ Prints an array with one item per node run that logged: its `nodeRunIdentifier` 
 port api workflows runs logs wfr_0123456789abcdef
 port api workflows runs logs wfr_0123456789abcdef --format yaml
 port api workflows runs logs wfr_0123456789abcdef | jq -r '.[].logs[].message'
+```
+
+#### Trigger a workflow run
+```bash
+port api workflows runs trigger <workflow-id> [--trigger-node <node-id>] [--inputs <file>|-] [--org <org-name>] [--format json|yaml]
+```
+
+Starts a run of the workflow and prints the created run (its `wfr_` identifier, status `IN_PROGRESS`), which you can follow with `runs get` or `runs logs`.
+
+- `--inputs`: a JSON file holding the run's inputs, or `-` to read them from stdin. It must hold a JSON object; anything else (an array, a string, `null`, invalid JSON) is rejected before any request. Without `--inputs` the run gets empty inputs (`{}`).
+- `--trigger-node`: the self-service trigger node to start the run from, one of the node identifiers `port api workflows triggers list` prints. A workflow with several self-service triggers needs it; without it the API answers 422.
+
+The request is sent once and never retried, even after a network error or a 429/5xx answer, so the command can't start a duplicate run. An empty `--inputs` or `--trigger-node` is rejected before any request.
+
+**Example:**
+```bash
+port api workflows runs trigger my_workflow
+port api workflows runs trigger my_workflow --inputs inputs.json
+jq -n '{env: "prod"}' | port api workflows runs trigger my_workflow --inputs -
+port api workflows runs trigger my_workflow --trigger-node my_trigger
+port api workflows runs trigger my_workflow --format yaml
+```
+
+#### Cancel a workflow run
+```bash
+port api workflows runs cancel <run-id> [--force] [--org <org-name>]
+```
+
+Asks the API to cancel the run and prints a confirmation on stderr, nothing on stdout. Without `--force` the run is `CANCELLING` until its running nodes finish; `--force` fails them at once. A run that is already completed or already cancelling fails with the API's 409 message.
+
+**Example:**
+```bash
+port api workflows runs cancel wfr_0123456789abcdef
+port api workflows runs cancel wfr_0123456789abcdef --force
 ```
 
 ### Blueprints
