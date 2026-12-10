@@ -42,6 +42,29 @@ func newWorkflowTestServer(t *testing.T, status int, body string) (*httptest.Ser
 	return server, &requests
 }
 
+// newPagedWorkflowRunsTestServer answers /auth/access_token and replies to every other request with the body
+// pages holds for the request's "next" query value ("" for the first page), recording those requests.
+func newPagedWorkflowRunsTestServer(t *testing.T, pages map[string]string) (*httptest.Server, *[]recordedRequest) {
+	t.Helper()
+	var requests []recordedRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		requests = append(requests, recordedRequest{method: r.Method, path: r.URL.Path, escapedPath: r.URL.EscapedPath(), query: r.URL.Query()})
+		body, ok := pages[r.URL.Query().Get("next")]
+		if !ok {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			io.WriteString(w, `{"ok":false,"error":"invalid_request","message":"unknown next token"}`)
+			return
+		}
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(server.Close)
+	return server, &requests
+}
+
 // runAPICommand executes "port api <args>" against server and returns what the command printed to stdout.
 func runAPICommand(t *testing.T, server *httptest.Server, args ...string) (string, error) {
 	t.Helper()
@@ -81,6 +104,9 @@ const (
 	workflowNodeBody = `{"ok":true,"node":{"identifier":"my_node","title":"My node","config":{"type":"SELF_SERVE_TRIGGER"}}}`
 	triggerListBody  = `{"ok":true,"triggers":[{"identifier":"trigger","config":{"type":"SELF_SERVE_TRIGGER"},"workflowIdentifier":"wf_one","workflowTitle":"One","workflowIcon":"Rocket","workflowDescription":"Deploys","workflowCategory":"Ops"}]}`
 	triggerListJSON  = `[{"identifier":"trigger","config":{"type":"SELF_SERVE_TRIGGER"},"workflowIdentifier":"wf_one","workflowTitle":"One","workflowIcon":"Rocket","workflowDescription":"Deploys","workflowCategory":"Ops"}]`
+	runListBody      = `{"ok":true,"workflowRuns":[{"identifier":"wfr_two","status":"COMPLETED","result":"FAILED"},{"identifier":"wfr_one","status":"IN_PROGRESS"}]}`
+	runListJSON      = `[{"identifier":"wfr_two","status":"COMPLETED","result":"FAILED"},{"identifier":"wfr_one","status":"IN_PROGRESS"}]`
+	runBody          = `{"ok":true,"workflowRun":{"identifier":"wfr_x","status":"COMPLETED","result":"SUCCESS","nodeRuns":[{"identifier":"wfnr_a"}]}}`
 )
 
 func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
@@ -157,6 +183,30 @@ func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
 			wantJSON:  `[{"identifier":"trigger","workflowIdentifier":"wf_one","permitted":false}]`,
 		},
 		{
+			name:      "runs list",
+			args:      []string{"workflows", "runs", "list"},
+			response:  runListBody,
+			wantPath:  "/workflows/runs",
+			wantQuery: url.Values{"limit": {"50"}},
+			wantJSON:  runListJSON,
+		},
+		{
+			name:      "runs list empty",
+			args:      []string{"workflows", "runs", "list"},
+			response:  `{"ok":true,"workflowRuns":[]}`,
+			wantPath:  "/workflows/runs",
+			wantQuery: url.Values{"limit": {"50"}},
+			wantJSON:  `[]`,
+		},
+		{
+			name:      "runs get",
+			args:      []string{"workflows", "runs", "get", "wfr_x"},
+			response:  runBody,
+			wantPath:  "/workflows/runs/wfr_x",
+			wantQuery: url.Values{},
+			wantJSON:  `{"identifier":"wfr_x","status":"COMPLETED","result":"SUCCESS","nodeRuns":[{"identifier":"wfnr_a"}]}`,
+		},
+		{
 			name:      "triggers list empty",
 			args:      []string{"workflows", "triggers", "list"},
 			response:  `{"ok":true,"triggers":[]}`,
@@ -206,6 +256,7 @@ func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
 func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
 	notFound := `{"ok":false,"error":"not_found","message":"Workflow with identifier \"x\" was not found"}`
 	forbidden := `{"ok":false,"error":"forbidden","message":"You do not have permission to read workflows"}`
+	runNotFound := `{"ok":false,"error":"not_found","message":"Workflow run with identifier \"x\" was not found"}`
 
 	tests := []struct {
 		name        string
@@ -220,6 +271,8 @@ func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
 		{"get forbidden", []string{"workflows", "get", "x"}, http.StatusForbidden, forbidden, "failed to get workflow", "You do not have permission to read workflows"},
 		{"triggers list forbidden", []string{"workflows", "triggers", "list"}, http.StatusForbidden, forbidden, "failed to list workflow triggers", "You do not have permission to read workflows"},
 		{"nodes get not found", []string{"workflows", "nodes", "get", "x", "y"}, http.StatusNotFound, notFound, "failed to get workflow node", `Workflow with identifier \"x\" was not found`},
+		{"runs list forbidden", []string{"workflows", "runs", "list"}, http.StatusForbidden, forbidden, "failed to list workflow runs", "You do not have permission to read workflows"},
+		{"runs get not found", []string{"workflows", "runs", "get", "x"}, http.StatusNotFound, runNotFound, "failed to get workflow run", `Workflow run with identifier \"x\" was not found`},
 	}
 
 	for _, tt := range tests {
@@ -253,6 +306,8 @@ func TestWorkflowsReadCommands_FailOnMissingEnvelopeField(t *testing.T) {
 		{"triggers list", []string{"workflows", "triggers", "list"}, "failed to list workflow triggers", `"triggers"`},
 		{"get", []string{"workflows", "get", "x"}, "failed to get workflow", `"workflow"`},
 		{"nodes get", []string{"workflows", "nodes", "get", "x", "y"}, "failed to get workflow node", `"node"`},
+		{"runs list", []string{"workflows", "runs", "list"}, "failed to list workflow runs", `"workflowRuns"`},
+		{"runs get", []string{"workflows", "runs", "get", "x"}, "failed to get workflow run", `"workflowRun"`},
 	}
 
 	for _, tt := range tests {
@@ -297,17 +352,31 @@ func TestWorkflowsGet_YAMLFormat(t *testing.T) {
 }
 
 func TestWorkflowsCommands_EscapeIdentifiersInPath(t *testing.T) {
-	server, requests := newWorkflowTestServer(t, http.StatusOK, workflowBody)
-
-	if _, err := runAPICommand(t, server, "workflows", "get", "a b/c"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	tests := []struct {
+		name     string
+		args     []string
+		response string
+		wantPath string
+	}{
+		{"get", []string{"workflows", "get", "a b/c"}, workflowBody, "/workflows/a%20b%2Fc"},
+		{"runs get", []string{"workflows", "runs", "get", "a b/c"}, runBody, "/workflows/runs/a%20b%2Fc"},
 	}
 
-	if len(*requests) != 1 {
-		t.Fatalf("expected 1 API request, got %d", len(*requests))
-	}
-	if got := (*requests)[0].escapedPath; got != "/workflows/a%20b%2Fc" {
-		t.Errorf("expected escaped path %q, got %q", "/workflows/a%20b%2Fc", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newWorkflowTestServer(t, http.StatusOK, tt.response)
+
+			if _, err := runAPICommand(t, server, tt.args...); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(*requests) != 1 {
+				t.Fatalf("expected 1 API request, got %d", len(*requests))
+			}
+			if got := (*requests)[0].escapedPath; got != tt.wantPath {
+				t.Errorf("expected escaped path %q, got %q", tt.wantPath, got)
+			}
+		})
 	}
 }
 
@@ -323,6 +392,9 @@ func TestWorkflowsCommands_RejectWrongArgumentCount(t *testing.T) {
 		{"triggers list with an argument", []string{"workflows", "triggers", "list", "a"}},
 		{"triggers list blueprint without entity", []string{"workflows", "triggers", "list", "--blueprint", "svc"}},
 		{"triggers list entity without blueprint", []string{"workflows", "triggers", "list", "--entity", "api"}},
+		{"runs list with an argument", []string{"workflows", "runs", "list", "extra-arg"}},
+		{"runs get without id", []string{"workflows", "runs", "get"}},
+		{"runs get with two ids", []string{"workflows", "runs", "get", "a", "b"}},
 	}
 
 	for _, tt := range tests {
@@ -336,5 +408,182 @@ func TestWorkflowsCommands_RejectWrongArgumentCount(t *testing.T) {
 				t.Errorf("expected no API request, got %d", len(*requests))
 			}
 		})
+	}
+}
+
+func TestWorkflowRunsList_SendFiltersAsQuery(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      []string
+		wantQuery url.Values
+	}{
+		{
+			name: "every filter, array filters as repeated keys",
+			args: []string{
+				"--workflow", "a", "--workflow", "b", "--status", "WAITING_FOR_INPUT,IN_PROGRESS", "--result", "FAILED",
+				"--source", "API", "--created-by", "u@x.io", "--created-after", "2026-12-01T00:00:00Z",
+				"--created-before", "2026-12-09T00:00:00Z", "--exclude-node-runs",
+			},
+			wantQuery: url.Values{
+				"workflowIdentifiers": {"a", "b"},
+				"statuses":            {"WAITING_FOR_INPUT", "IN_PROGRESS"},
+				"results":             {"FAILED"},
+				"sources":             {"API"},
+				"createdBy":           {"u@x.io"},
+				"createdAfter":        {"2026-12-01T00:00:00Z"},
+				"createdBefore":       {"2026-12-09T00:00:00Z"},
+				"excludeNodeRuns":     {"true"},
+				"limit":               {"50"},
+			},
+		},
+		{
+			name:      "comma-separated results",
+			args:      []string{"--result", "FAILED,CANCELLED"},
+			wantQuery: url.Values{"results": {"FAILED", "CANCELLED"}, "limit": {"50"}},
+		},
+		{
+			name:      "date-time with an offset is sent in UTC",
+			args:      []string{"--created-after", "2026-12-01T02:00:00+02:00"},
+			wantQuery: url.Values{"createdAfter": {"2026-12-01T00:00:00Z"}, "limit": {"50"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newWorkflowTestServer(t, http.StatusOK, runListBody)
+
+			if _, err := runAPICommand(t, server, append([]string{"workflows", "runs", "list"}, tt.args...)...); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(*requests) != 1 {
+				t.Fatalf("expected 1 API request, got %d", len(*requests))
+			}
+			if got := (*requests)[0].query; !reflect.DeepEqual(got, tt.wantQuery) {
+				t.Errorf("expected query %v, got %v", tt.wantQuery, got)
+			}
+		})
+	}
+}
+
+func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr []string
+	}{
+		{"runs list result as status", []string{"workflows", "runs", "list", "--status", "FAILED"}, []string{"--status", "FAILED", "COMPLETED, IN_PROGRESS, CANCELLING, WAITING_FOR_INPUT"}},
+		{"runs list cached result", []string{"workflows", "runs", "list", "--result", "CACHED"}, []string{"--result", "CACHED", "SUCCESS, FAILED, CANCELLED"}},
+		{"runs list unknown source", []string{"workflows", "runs", "list", "--source", "API,CLI"}, []string{"--source", "CLI", "UI, API, EVENT, TEST, MCP, WORKFLOW"}},
+		{"runs list date-only created-after", []string{"workflows", "runs", "list", "--created-after", "2026-12-01"}, []string{"--created-after", "2026-12-01"}},
+		{"runs list created-before not a date", []string{"workflows", "runs", "list", "--created-before", "yesterday"}, []string{"--created-before", "yesterday"}},
+		{"runs list zero limit", []string{"workflows", "runs", "list", "--limit", "0"}, []string{"--limit"}},
+		{"runs list negative limit", []string{"workflows", "runs", "list", "--limit", "-1"}, []string{"--limit"}},
+		{"triggers list empty blueprint", []string{"workflows", "triggers", "list", "--blueprint", "", "--entity", "api"}, []string{"--blueprint"}},
+		{"triggers list empty entity", []string{"workflows", "triggers", "list", "--blueprint", "svc", "--entity", ""}, []string{"--entity"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newWorkflowTestServer(t, http.StatusOK, runListBody)
+
+			_, err := runAPICommand(t, server, tt.args...)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			for _, want := range tt.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("expected error to contain %q, got %v", want, err)
+				}
+			}
+			if len(*requests) != 0 {
+				t.Errorf("expected no API request, got %d", len(*requests))
+			}
+		})
+	}
+}
+
+func TestWorkflowRunsList_FollowsNextUntilLimit(t *testing.T) {
+	pages := map[string]string{
+		"":   `{"ok":true,"workflowRuns":[{"identifier":"r1"},{"identifier":"r2"}],"next":"p2"}`,
+		"p2": `{"ok":true,"workflowRuns":[{"identifier":"r3"},{"identifier":"r4"}],"next":"p3"}`,
+		"p3": `{"ok":true,"workflowRuns":[{"identifier":"r5"}]}`,
+	}
+
+	tests := []struct {
+		name        string
+		args        []string
+		wantQueries []url.Values
+		wantJSON    string
+	}{
+		{
+			name: "stops once it has the limit",
+			args: []string{"--result", "FAILED", "--limit", "3"},
+			wantQueries: []url.Values{
+				{"results": {"FAILED"}, "limit": {"3"}},
+				{"results": {"FAILED"}, "limit": {"1"}, "next": {"p2"}},
+			},
+			wantJSON: `[{"identifier":"r1"},{"identifier":"r2"},{"identifier":"r3"}]`,
+		},
+		{
+			name: "stops at the page without next",
+			args: []string{"--limit", "10"},
+			wantQueries: []url.Values{
+				{"limit": {"10"}},
+				{"limit": {"8"}, "next": {"p2"}},
+				{"limit": {"6"}, "next": {"p3"}},
+			},
+			wantJSON: `[{"identifier":"r1"},{"identifier":"r2"},{"identifier":"r3"},{"identifier":"r4"},{"identifier":"r5"}]`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newPagedWorkflowRunsTestServer(t, pages)
+
+			out, err := runAPICommand(t, server, append([]string{"workflows", "runs", "list"}, tt.args...)...)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(*requests) != len(tt.wantQueries) {
+				t.Fatalf("expected %d API requests, got %d", len(tt.wantQueries), len(*requests))
+			}
+			for i, want := range tt.wantQueries {
+				got := (*requests)[i]
+				if got.method != http.MethodGet || got.path != "/workflows/runs" {
+					t.Errorf("request %d: expected GET /workflows/runs, got %s %s", i, got.method, got.path)
+				}
+				if !reflect.DeepEqual(got.query, want) {
+					t.Errorf("request %d: expected query %v, got %v", i, want, got.query)
+				}
+			}
+
+			var gotJSON, wantJSON any
+			if err := json.Unmarshal([]byte(out), &gotJSON); err != nil {
+				t.Fatalf("stdout is not JSON: %v\n%s", err, out)
+			}
+			if err := json.Unmarshal([]byte(tt.wantJSON), &wantJSON); err != nil {
+				t.Fatalf("bad expected JSON in test: %v", err)
+			}
+			if !reflect.DeepEqual(gotJSON, wantJSON) {
+				t.Errorf("expected stdout %s, got %s", tt.wantJSON, out)
+			}
+		})
+	}
+}
+
+func TestWorkflowRunsList_CapsPageSizeAtAPIMaximum(t *testing.T) {
+	server, requests := newWorkflowTestServer(t, http.StatusOK, runListBody)
+
+	if _, err := runAPICommand(t, server, "workflows", "runs", "list", "--limit", "1500"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("expected 1 API request, got %d", len(*requests))
+	}
+	if got := (*requests)[0].query.Get("limit"); got != "1000" {
+		t.Errorf("expected limit=1000, got %q", got)
 	}
 }

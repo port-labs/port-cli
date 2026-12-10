@@ -9,10 +9,12 @@ All notable changes to this project will be documented in this file.
 - `port api call --data` can read the request body from a file (`--data @body.json`) or from stdin (`--data -`), so large bodies no longer have to be passed as a command-line argument.
 - `port api workflows list` (with `--include-deleted`), `port api workflows get <workflow-id>` and `port api workflows nodes get <workflow-id> <node-id>` read workflows and their nodes from the CLI, with `--org` and `--format json|yaml`.
 - `port api workflows triggers list` lists the self-service workflow triggers you can run, optionally for one entity (`--blueprint` with `--entity`) and including the ones you can't run (`--include-non-executable`), with `--org` and `--format json|yaml`.
+- `port api workflows runs list` lists workflow runs newest first, filtered by workflow, status, result, source, creator and creation time (`--workflow`, `--status`, `--result`, `--source`, `--created-by`, `--created-after`, `--created-before`), optionally without node runs (`--exclude-node-runs`), following the API's `next` token up to `--limit` runs (default 50); `port api workflows runs get <run-id>` reads one run. Both take `--org` and `--format json|yaml`.
 
 ### Fixed
 
 - `port api workflows get` and `port api workflows nodes get` fail with an error naming the missing field when the API answer lacks `workflow` / `node`, instead of printing `null` and exiting 0.
+- `port api workflows triggers list` rejects an empty `--blueprint` or `--entity` before sending a request, instead of silently dropping the entity filter or sending an empty one.
 
 ## 0.5.0
 
