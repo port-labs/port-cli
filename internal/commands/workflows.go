@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +65,7 @@ func registerWorkflowsGroup() *cobra.Command {
 	}
 	runsCmd.AddCommand(registerWorkflowRunList())
 	runsCmd.AddCommand(registerWorkflowRunGet())
+	runsCmd.AddCommand(registerWorkflowRunLogs())
 
 	workflowsCmd.AddCommand(registerWorkflowList())
 	workflowsCmd.AddCommand(registerWorkflowGet())
@@ -311,16 +313,34 @@ port api workflows runs list --org my-org`,
 			if limit <= 0 {
 				return fmt.Errorf("invalid value for --limit: %d. It must be a positive number", limit)
 			}
-			for flagName, flag := range map[string]struct {
+			for _, flag := range []struct {
+				name   string
+				values []string
+			}{
+				{"workflow", workflows},
+				{"status", statuses},
+				{"result", results},
+				{"source", sources},
+			} {
+				// "--status ''" parses to no values and "--workflow a,,b" to an empty one.
+				if cmd.Flags().Changed(flag.name) && (len(flag.values) == 0 || slices.Contains(flag.values, "")) {
+					return fmt.Errorf("invalid value for --%s: it must not be empty", flag.name)
+				}
+			}
+			if cmd.Flags().Changed("created-by") && createdBy == "" {
+				return fmt.Errorf("invalid value for --created-by: it must not be empty")
+			}
+			for _, flag := range []struct {
+				name    string
 				values  []string
 				allowed []string
 			}{
-				"--status": {statuses, workflowRunStatuses},
-				"--result": {results, workflowRunResults},
-				"--source": {sources, workflowRunSources},
+				{"--status", statuses, workflowRunStatuses},
+				{"--result", results, workflowRunResults},
+				{"--source", sources, workflowRunSources},
 			} {
 				for _, value := range flag.values {
-					if err := validateStringEnum(flagName, value, flag.allowed); err != nil {
+					if err := validateStringEnum(flag.name, value, flag.allowed); err != nil {
 						return err
 					}
 				}
@@ -419,6 +439,47 @@ port api workflows runs get wfr_0123456789abcdef --org my-org`,
 			result, err := client.GetWorkflowRun(cmd.Context(), args[0])
 			if err != nil {
 				return fmt.Errorf("failed to get workflow run: %w", err)
+			}
+
+			return formatOutput(result, format)
+		},
+	}
+
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// registerWorkflowRunLogs registers the workflow runs logs command.
+func registerWorkflowRunLogs() *cobra.Command {
+	var org, format string
+
+	cmd := &cobra.Command{
+		Use:   "logs <run-id>",
+		Short: "Get the logs of a workflow run, grouped by node run",
+		Args:  cobra.ExactArgs(1),
+		Example: ` # get the logs of a workflow run
+port api workflows runs logs wfr_0123456789abcdef
+
+# print as YAML
+port api workflows runs logs wfr_0123456789abcdef --format yaml
+
+# get the logs of a workflow run of another organization
+port api workflows runs logs wfr_0123456789abcdef --org my-org
+
+# print only the log messages
+port api workflows runs logs wfr_0123456789abcdef | jq -r '.[].logs[].message'`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			result, err := client.GetWorkflowRunLogs(cmd.Context(), args[0])
+			if err != nil {
+				return fmt.Errorf("failed to get workflow run logs: %w", err)
 			}
 
 			return formatOutput(result, format)

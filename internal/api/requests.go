@@ -1560,12 +1560,12 @@ func (q WorkflowRunsQuery) values() url.Values {
 	if q.CreatedBy != "" {
 		values.Set("createdBy", q.CreatedBy)
 	}
-	// The API accepts only UTC date-times ("Z"), not offsets.
+	// The API accepts only UTC date-times ("Z"), not offsets; RFC3339Nano keeps fractional seconds.
 	if !q.CreatedAfter.IsZero() {
-		values.Set("createdAfter", q.CreatedAfter.UTC().Format(time.RFC3339))
+		values.Set("createdAfter", q.CreatedAfter.UTC().Format(time.RFC3339Nano))
 	}
 	if !q.CreatedBefore.IsZero() {
-		values.Set("createdBefore", q.CreatedBefore.UTC().Format(time.RFC3339))
+		values.Set("createdBefore", q.CreatedBefore.UTC().Format(time.RFC3339Nano))
 	}
 	if q.ExcludeNodeRuns {
 		values.Set("excludeNodeRuns", "true")
@@ -1627,4 +1627,30 @@ func (c *Client) GetWorkflowRun(ctx context.Context, runID string) (WorkflowRun,
 	}
 
 	return result.WorkflowRun, nil
+}
+
+// WorkflowRunNodeLogs holds the logs of one node run of a workflow run: its nodeRunIdentifier and its logs,
+// each with level, message, createdAt and updatedAt.
+type WorkflowRunNodeLogs map[string]interface{}
+
+// GetWorkflowRunLogs retrieves the logs of a workflow run, one entry per node run that logged.
+func (c *Client) GetWorkflowRunLogs(ctx context.Context, runID string) ([]WorkflowRunNodeLogs, error) {
+	resp, err := c.request(ctx, "GET", fmt.Sprintf("/workflows/runs/%s/logs", url.PathEscape(runID)), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		Logs []WorkflowRunNodeLogs `json:"logs"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflow run logs: %w", err)
+	}
+	// An empty array decodes to a non-nil slice; only an absent or null field leaves it nil.
+	if result.Logs == nil {
+		return nil, missingFieldError("logs")
+	}
+
+	return result.Logs, nil
 }

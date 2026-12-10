@@ -107,6 +107,8 @@ const (
 	runListBody      = `{"ok":true,"workflowRuns":[{"identifier":"wfr_two","status":"COMPLETED","result":"FAILED"},{"identifier":"wfr_one","status":"IN_PROGRESS"}]}`
 	runListJSON      = `[{"identifier":"wfr_two","status":"COMPLETED","result":"FAILED"},{"identifier":"wfr_one","status":"IN_PROGRESS"}]`
 	runBody          = `{"ok":true,"workflowRun":{"identifier":"wfr_x","status":"COMPLETED","result":"SUCCESS","nodeRuns":[{"identifier":"wfnr_a"}]}}`
+	runLogsBody      = `{"logs":[{"nodeRunIdentifier":"wfnr_a","logs":[{"level":"INFO","message":"started","createdAt":"2026-12-01T00:00:00.123Z","updatedAt":"2026-12-01T00:00:00.123Z"}]}]}`
+	runLogsJSON      = `[{"nodeRunIdentifier":"wfnr_a","logs":[{"level":"INFO","message":"started","createdAt":"2026-12-01T00:00:00.123Z","updatedAt":"2026-12-01T00:00:00.123Z"}]}]`
 )
 
 func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
@@ -207,6 +209,22 @@ func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
 			wantJSON:  `{"identifier":"wfr_x","status":"COMPLETED","result":"SUCCESS","nodeRuns":[{"identifier":"wfnr_a"}]}`,
 		},
 		{
+			name:      "runs logs",
+			args:      []string{"workflows", "runs", "logs", "wfr_x"},
+			response:  runLogsBody,
+			wantPath:  "/workflows/runs/wfr_x/logs",
+			wantQuery: url.Values{},
+			wantJSON:  runLogsJSON,
+		},
+		{
+			name:      "runs logs empty",
+			args:      []string{"workflows", "runs", "logs", "wfr_x"},
+			response:  `{"logs":[]}`,
+			wantPath:  "/workflows/runs/wfr_x/logs",
+			wantQuery: url.Values{},
+			wantJSON:  `[]`,
+		},
+		{
 			name:      "triggers list empty",
 			args:      []string{"workflows", "triggers", "list"},
 			response:  `{"ok":true,"triggers":[]}`,
@@ -273,6 +291,7 @@ func TestWorkflowsReadCommands_SurfaceAPIErrors(t *testing.T) {
 		{"nodes get not found", []string{"workflows", "nodes", "get", "x", "y"}, http.StatusNotFound, notFound, "failed to get workflow node", `Workflow with identifier \"x\" was not found`},
 		{"runs list forbidden", []string{"workflows", "runs", "list"}, http.StatusForbidden, forbidden, "failed to list workflow runs", "You do not have permission to read workflows"},
 		{"runs get not found", []string{"workflows", "runs", "get", "x"}, http.StatusNotFound, runNotFound, "failed to get workflow run", `Workflow run with identifier \"x\" was not found`},
+		{"runs logs not found", []string{"workflows", "runs", "logs", "x"}, http.StatusNotFound, runNotFound, "failed to get workflow run logs", `Workflow run with identifier \"x\" was not found`},
 	}
 
 	for _, tt := range tests {
@@ -308,6 +327,7 @@ func TestWorkflowsReadCommands_FailOnMissingEnvelopeField(t *testing.T) {
 		{"nodes get", []string{"workflows", "nodes", "get", "x", "y"}, "failed to get workflow node", `"node"`},
 		{"runs list", []string{"workflows", "runs", "list"}, "failed to list workflow runs", `"workflowRuns"`},
 		{"runs get", []string{"workflows", "runs", "get", "x"}, "failed to get workflow run", `"workflowRun"`},
+		{"runs logs", []string{"workflows", "runs", "logs", "x"}, "failed to get workflow run logs", `"logs"`},
 	}
 
 	for _, tt := range tests {
@@ -360,6 +380,7 @@ func TestWorkflowsCommands_EscapeIdentifiersInPath(t *testing.T) {
 	}{
 		{"get", []string{"workflows", "get", "a b/c"}, workflowBody, "/workflows/a%20b%2Fc"},
 		{"runs get", []string{"workflows", "runs", "get", "a b/c"}, runBody, "/workflows/runs/a%20b%2Fc"},
+		{"runs logs", []string{"workflows", "runs", "logs", "a b/c"}, runLogsBody, "/workflows/runs/a%20b%2Fc/logs"},
 	}
 
 	for _, tt := range tests {
@@ -395,6 +416,8 @@ func TestWorkflowsCommands_RejectWrongArgumentCount(t *testing.T) {
 		{"runs list with an argument", []string{"workflows", "runs", "list", "extra-arg"}},
 		{"runs get without id", []string{"workflows", "runs", "get"}},
 		{"runs get with two ids", []string{"workflows", "runs", "get", "a", "b"}},
+		{"runs logs without id", []string{"workflows", "runs", "logs"}},
+		{"runs logs with two ids", []string{"workflows", "runs", "logs", "a", "b"}},
 	}
 
 	for _, tt := range tests {
@@ -446,6 +469,16 @@ func TestWorkflowRunsList_SendFiltersAsQuery(t *testing.T) {
 			args:      []string{"--created-after", "2026-12-01T02:00:00+02:00"},
 			wantQuery: url.Values{"createdAfter": {"2026-12-01T00:00:00Z"}, "limit": {"50"}},
 		},
+		{
+			name:      "fractional seconds are kept",
+			args:      []string{"--created-after", "2026-12-01T00:00:00.123456Z"},
+			wantQuery: url.Values{"createdAfter": {"2026-12-01T00:00:00.123456Z"}, "limit": {"50"}},
+		},
+		{
+			name:      "date-time with an offset and fractional seconds is sent in UTC",
+			args:      []string{"--created-before", "2026-12-01T02:00:00.5+02:00"},
+			wantQuery: url.Values{"createdBefore": {"2026-12-01T00:00:00.5Z"}, "limit": {"50"}},
+		},
 	}
 
 	for _, tt := range tests {
@@ -479,6 +512,10 @@ func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
 		{"runs list created-before not a date", []string{"workflows", "runs", "list", "--created-before", "yesterday"}, []string{"--created-before", "yesterday"}},
 		{"runs list zero limit", []string{"workflows", "runs", "list", "--limit", "0"}, []string{"--limit"}},
 		{"runs list negative limit", []string{"workflows", "runs", "list", "--limit", "-1"}, []string{"--limit"}},
+		{"runs list empty workflow entry", []string{"workflows", "runs", "list", "--workflow", "a,,b"}, []string{"--workflow", "must not be empty"}},
+		{"runs list empty status", []string{"workflows", "runs", "list", "--status", ""}, []string{"--status", "must not be empty"}},
+		{"runs list trailing empty source", []string{"workflows", "runs", "list", "--source", "API,"}, []string{"--source", "must not be empty"}},
+		{"runs list empty created-by", []string{"workflows", "runs", "list", "--created-by", ""}, []string{"--created-by", "must not be empty"}},
 		{"triggers list empty blueprint", []string{"workflows", "triggers", "list", "--blueprint", "", "--entity", "api"}, []string{"--blueprint"}},
 		{"triggers list empty entity", []string{"workflows", "triggers", "list", "--blueprint", "svc", "--entity", ""}, []string{"--entity"}},
 	}
@@ -500,6 +537,42 @@ func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
 				t.Errorf("expected no API request, got %d", len(*requests))
 			}
 		})
+	}
+}
+
+func TestWorkflowRunsList_NamesInvalidFlagsInFixedOrder(t *testing.T) {
+	server, requests := newWorkflowTestServer(t, http.StatusOK, runListBody)
+
+	// Repeated because a random order would name another flag on some runs.
+	for i := 0; i < 20; i++ {
+		_, err := runAPICommand(t, server, "workflows", "runs", "list", "--status", "BAD", "--result", "BAD", "--source", "BAD")
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if !strings.Contains(err.Error(), "--status") || strings.Contains(err.Error(), "--result") || strings.Contains(err.Error(), "--source") {
+			t.Fatalf("run %d: expected the error to name only --status, got %v", i, err)
+		}
+	}
+	if len(*requests) != 0 {
+		t.Errorf("expected no API request, got %d", len(*requests))
+	}
+}
+
+func TestWorkflowRunsList_StopsAtEmptyPageWithNext(t *testing.T) {
+	server, requests := newPagedWorkflowRunsTestServer(t, map[string]string{
+		"": `{"ok":true,"workflowRuns":[],"next":"p2"}`,
+	})
+
+	out, err := runAPICommand(t, server, "workflows", "runs", "list")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("expected 1 API request, got %d", len(*requests))
+	}
+	if strings.TrimSpace(out) != "[]" {
+		t.Errorf("expected stdout [], got %q", out)
 	}
 }
 
