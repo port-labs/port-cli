@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -207,9 +208,14 @@ Credentials can be provided via:
 		fang.WithNotifySignal(os.Interrupt)); err != nil {
 		output.Init(noColor)
 		output.SetVerbosity(output.NormalLevel)
+		exitCode := 1
+		var exitErr *commands.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.Code
+		}
 		if jsonErrors {
 			_ = output.PrintJSONError(err)
-			os.Exit(1)
+			os.Exit(exitCode)
 		}
 		formattedErr := output.FormatError(err)
 		if formattedErr != "" {
@@ -217,6 +223,6 @@ Credentials can be provided via:
 		} else {
 			output.ErrorPrintf("%s: %v\n", output.Error("Error"), err)
 		}
-		os.Exit(1)
+		os.Exit(exitCode)
 	}
 }
