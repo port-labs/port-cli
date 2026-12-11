@@ -16,9 +16,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// outputFormats are the values --format takes.
+var outputFormats = []string{"json", "yaml"}
+
 // formatOutput formats and displays output data.
 func formatOutput(data interface{}, format string) error {
-	if err := validateStringEnum("--format", format, []string{"json", "yaml"}); err != nil {
+	if err := validateStringEnum("--format", format, outputFormats); err != nil {
 		return err
 	}
 	switch format {
