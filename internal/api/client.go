@@ -251,6 +251,9 @@ func (c *Client) requestWithRetries(ctx context.Context, method, path string, da
 		resp, err = c.httpClient.Do(req)
 		if err != nil {
 			if attempt == retries {
+				if retries == 0 {
+					return nil, fmt.Errorf("failed to execute request: %w", err)
+				}
 				return nil, fmt.Errorf("failed to execute request after %d attempts: %w", retries+1, err)
 			}
 			// Retry on network errors

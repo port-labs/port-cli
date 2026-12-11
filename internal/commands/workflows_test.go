@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -84,6 +86,13 @@ func runAPICommand(t *testing.T, server *httptest.Server, args ...string) (strin
 // printed to stdout and to stderr.
 func runAPICommandWithIO(t *testing.T, server *httptest.Server, stdin io.Reader, args ...string) (string, string, error) {
 	t.Helper()
+	return runAPICommandWithContext(t, context.Background(), server, stdin, args...)
+}
+
+// runAPICommandWithContext is runAPICommandWithIO run with a base context, such as one carrying a fake watch
+// clock or one the test cancels.
+func runAPICommandWithContext(t *testing.T, baseCtx context.Context, server *httptest.Server, stdin io.Reader, args ...string) (string, string, error) {
+	t.Helper()
 
 	var stderr bytes.Buffer
 	rootCmd := &cobra.Command{Use: "port", SilenceUsage: true, SilenceErrors: true}
@@ -93,7 +102,7 @@ func runAPICommandWithIO(t *testing.T, server *httptest.Server, stdin io.Reader,
 	rootCmd.SetErr(&stderr)
 	rootCmd.SetArgs(append([]string{"api"}, args...))
 
-	ctx := WithGlobalFlags(context.Background(), GlobalFlags{
+	ctx := WithGlobalFlags(baseCtx, GlobalFlags{
 		ConfigFile:   filepath.Join(t.TempDir(), "config.yaml"),
 		ClientID:     "id",
 		ClientSecret: "secret",
@@ -463,6 +472,10 @@ func TestWorkflowRunsTrigger_SendsOnce(t *testing.T) {
 			if !strings.Contains(err.Error(), "failed to trigger workflow run") || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("expected error to contain %q and %q, got %v", "failed to trigger workflow run", tt.wantErr, err)
 			}
+			// The request is sent once, so the message mustn't suggest it was retried.
+			if strings.Contains(err.Error(), "attempts") {
+				t.Errorf("expected the error not to count attempts, got %v", err)
+			}
 			if got := posts.Load(); got != 1 {
 				t.Errorf("expected exactly 1 POST, got %d", got)
 			}
@@ -602,6 +615,7 @@ func TestWorkflowsCommands_EscapeIdentifiersInPath(t *testing.T) {
 	}{
 		{"get", []string{"workflows", "get", "a b/c"}, workflowBody, "/workflows/a%20b%2Fc"},
 		{"runs get", []string{"workflows", "runs", "get", "a b/c"}, runBody, "/workflows/runs/a%20b%2Fc"},
+		{"runs watch", []string{"workflows", "runs", "watch", "a b/c"}, runBody, "/workflows/runs/a%20b%2Fc"},
 		{"runs logs", []string{"workflows", "runs", "logs", "a b/c"}, runLogsBody, "/workflows/runs/a%20b%2Fc/logs"},
 		{"runs trigger", []string{"workflows", "runs", "trigger", "a b/c"}, triggeredRunBody, "/workflows/a%20b%2Fc/runs"},
 		{"runs cancel", []string{"workflows", "runs", "cancel", "a b/c"}, `{"ok":true}`, "/workflows/runs/a%20b%2Fc/cancel"},
@@ -646,6 +660,8 @@ func TestWorkflowsCommands_RejectWrongArgumentCount(t *testing.T) {
 		{"runs trigger with two ids", []string{"workflows", "runs", "trigger", "a", "b"}},
 		{"runs cancel without id", []string{"workflows", "runs", "cancel"}},
 		{"runs cancel with two ids", []string{"workflows", "runs", "cancel", "a", "b"}},
+		{"runs watch without id", []string{"workflows", "runs", "watch"}},
+		{"runs watch with two ids", []string{"workflows", "runs", "watch", "a", "b"}},
 	}
 
 	for _, tt := range tests {
@@ -759,6 +775,15 @@ func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
 		{"runs trigger inputs missing file", append(slices.Clone(trigger), "--inputs", filepath.Join(t.TempDir(), "missing.json")), []string{"--inputs", "missing.json"}},
 		{"runs trigger empty inputs", append(slices.Clone(trigger), "--inputs", ""), []string{"--inputs", "must not be empty"}},
 		{"runs trigger empty trigger node", append(slices.Clone(trigger), "--trigger-node", ""), []string{"--trigger-node", "must not be empty"}},
+		{"runs watch zero interval", []string{"workflows", "runs", "watch", "wfr_x", "--interval", "0"}, []string{"--interval", "must be positive"}},
+		{"runs watch negative interval", []string{"workflows", "runs", "watch", "wfr_x", "--interval", "-1s"}, []string{"--interval", "must be positive"}},
+		{"runs watch negative timeout", []string{"workflows", "runs", "watch", "wfr_x", "--timeout", "-1s"}, []string{"--timeout", "must not be negative"}},
+		{"runs watch timeout not a duration", []string{"workflows", "runs", "watch", "wfr_x", "--timeout", "x"}, []string{"--timeout", "x"}},
+		{"runs watch unknown format", []string{"workflows", "runs", "watch", "wfr_x", "--format", "xml"}, []string{"--format", "xml"}},
+		{"runs trigger timeout without watch", append(slices.Clone(trigger), "--timeout", "1m"), []string{"--timeout", "--watch"}},
+		{"runs trigger interval without watch", append(slices.Clone(trigger), "--interval", "1s"), []string{"--interval", "--watch"}},
+		{"runs trigger watch with zero interval", append(slices.Clone(trigger), "--watch", "--interval", "0"), []string{"--interval", "must be positive"}},
+		{"runs trigger watch with unknown format", append(slices.Clone(trigger), "--watch", "--format", "xml"), []string{"--format", "xml"}},
 	}
 
 	for _, tt := range tests {
@@ -899,5 +924,353 @@ func TestWorkflowRunsList_CapsPageSizeAtAPIMaximum(t *testing.T) {
 	}
 	if got := (*requests)[0].query.Get("limit"); got != "1000" {
 		t.Errorf("expected limit=1000, got %q", got)
+	}
+}
+
+// newScriptedWorkflowRunTestServer answers /auth/access_token, POST /workflows/{id}/runs with triggeredRunBody,
+// and each GET /workflows/runs/{id} with the next run of runs (repeating the last one), recording every other
+// request.
+func newScriptedWorkflowRunTestServer(t *testing.T, runs ...string) (*httptest.Server, *[]recordedRequest) {
+	t.Helper()
+	var requests []recordedRequest
+	gets := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		requests = append(requests, recordedRequest{method: r.Method, path: r.URL.Path, escapedPath: r.URL.EscapedPath(), query: r.URL.Query()})
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs"):
+			w.WriteHeader(http.StatusCreated)
+			io.WriteString(w, triggeredRunBody)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/workflows/runs/"):
+			run := runs[min(gets, len(runs)-1)]
+			gets++
+			io.WriteString(w, `{"ok":true,"workflowRun":`+run+`}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"ok":false,"error":"not_found","message":"unexpected request"}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &requests
+}
+
+// fakeWatchClock is a watch clock whose time moves only when the watch sleeps; it records every sleep and
+// runs onSleep, when set, with the number of sleeps so far.
+type fakeWatchClock struct {
+	now     time.Time
+	sleeps  []time.Duration
+	onSleep func(n int)
+}
+
+func (c *fakeWatchClock) context(ctx context.Context) context.Context {
+	return withWatchClock(ctx, watchClock{
+		now: func() time.Time { return c.now },
+		sleep: func(ctx context.Context, d time.Duration) error {
+			c.sleeps = append(c.sleeps, d)
+			c.now = c.now.Add(d)
+			if c.onSleep != nil {
+				c.onSleep(len(c.sleeps))
+			}
+			return ctx.Err()
+		},
+	})
+}
+
+// runWatchCommand runs "port api <args>" against server with a fake watch clock.
+func runWatchCommand(t *testing.T, server *httptest.Server, clock *fakeWatchClock, args ...string) (string, string, error) {
+	t.Helper()
+	return runAPICommandWithContext(t, clock.context(context.Background()), server, strings.NewReader(""), args...)
+}
+
+// exitCode returns the code the CLI exits with for err: the code of an *ExitError, else 1.
+func exitCode(err error) int {
+	var exitErr *ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.Code
+	}
+	return 1
+}
+
+// assertLineCount fails the test unless exactly want lines of stderr contain every part.
+func assertLineCount(t *testing.T, stderr string, want int, parts ...string) {
+	t.Helper()
+	got := 0
+	for _, line := range strings.Split(stderr, "\n") {
+		matches := true
+		for _, part := range parts {
+			if !strings.Contains(line, part) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			got++
+		}
+	}
+	if got != want {
+		t.Errorf("expected %d stderr lines containing %q, got %d in:\n%s", want, parts, got, stderr)
+	}
+}
+
+const (
+	watchRunInProgress = `{"identifier":"wfr_x","status":"IN_PROGRESS","nodeRuns":[]}`
+	watchRunWaiting    = `{"identifier":"wfr_x","status":"WAITING_FOR_INPUT","nodeRuns":[{"identifier":"wfnr_a","node":{"identifier":"build"},"status":"COMPLETED","result":"SUCCESS"},{"identifier":"wfnr_b","node":{"identifier":"approve"},"status":"WAITING_FOR_INPUT"}]}`
+	watchRunSucceeded  = `{"identifier":"wfr_x","status":"COMPLETED","result":"SUCCESS","nodeRuns":[{"identifier":"wfnr_a","node":{"identifier":"build"},"status":"COMPLETED","result":"SUCCESS"},{"identifier":"wfnr_b","node":{"identifier":"approve"},"status":"COMPLETED","result":"SUCCESS"},{"identifier":"wfnr_c","node":{"identifier":"lint"},"status":"COMPLETED","result":"CACHED"}]}`
+)
+
+func TestWorkflowRunsWatch_PrintsProgressOnceAndTheCompletedRun(t *testing.T) {
+	server, requests := newScriptedWorkflowRunTestServer(t, watchRunInProgress, watchRunWaiting, watchRunWaiting, watchRunSucceeded)
+	clock := &fakeWatchClock{}
+
+	out, stderr, err := runWatchCommand(t, server, clock, "workflows", "runs", "watch", "wfr_x")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(*requests) != 4 {
+		t.Fatalf("expected 4 API requests, got %d", len(*requests))
+	}
+	for i, got := range *requests {
+		if got.method != http.MethodGet || got.path != "/workflows/runs/wfr_x" {
+			t.Errorf("request %d: expected GET /workflows/runs/wfr_x, got %s %s", i, got.method, got.path)
+		}
+	}
+	if want := []time.Duration{3 * time.Second, 3 * time.Second, 3 * time.Second}; !reflect.DeepEqual(clock.sleeps, want) {
+		t.Errorf("expected sleeps %v, got %v", want, clock.sleeps)
+	}
+	assertJSONEqual(t, "stdout", out, watchRunSucceeded)
+
+	assertLineCount(t, stderr, 1, "wfr_x", "IN_PROGRESS")
+	assertLineCount(t, stderr, 1, "wfr_x", "WAITING_FOR_INPUT")
+	assertLineCount(t, stderr, 1, "wfr_x", "COMPLETED")
+	assertLineCount(t, stderr, 1, "wfnr_b", "port api workflows runs nodes respond wfnr_b --button")
+	assertLineCount(t, stderr, 1, "wfnr_a", "build", "SUCCESS")
+	assertLineCount(t, stderr, 1, "wfnr_b", "approve", "SUCCESS")
+	assertLineCount(t, stderr, 1, "wfnr_c", "lint", "CACHED")
+}
+
+func TestWorkflowRunsWatch_ExitsWithTheRunResultCode(t *testing.T) {
+	failed := `{"identifier":"wfr_x","status":"COMPLETED","result":"FAILED","nodeRuns":[{"identifier":"wfnr_a","node":{"identifier":"build"},"status":"COMPLETED","result":"FAILED"}]}`
+	cancelling := `{"identifier":"wfr_x","status":"CANCELLING","nodeRuns":[]}`
+	cancelled := `{"identifier":"wfr_x","status":"COMPLETED","result":"CANCELLED","nodeRuns":[]}`
+
+	tests := []struct {
+		name       string
+		runs       []string
+		wantCode   int
+		wantStderr [][]string
+	}{
+		{"failed", []string{watchRunInProgress, failed}, 2, [][]string{{"wfr_x", "IN_PROGRESS"}, {"wfr_x", "COMPLETED"}, {"wfnr_a", "build", "FAILED"}}},
+		{"cancelled", []string{watchRunInProgress, cancelling, cancelled}, 3, [][]string{{"wfr_x", "IN_PROGRESS"}, {"wfr_x", "CANCELLING"}, {"wfr_x", "COMPLETED"}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, _ := newScriptedWorkflowRunTestServer(t, tt.runs...)
+
+			out, stderr, err := runWatchCommand(t, server, &fakeWatchClock{}, "workflows", "runs", "watch", "wfr_x")
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := exitCode(err); got != tt.wantCode {
+				t.Errorf("expected exit code %d, got %d (%v)", tt.wantCode, got, err)
+			}
+			if !strings.Contains(err.Error(), "wfr_x") {
+				t.Errorf("expected the error to name the run, got %v", err)
+			}
+			assertJSONEqual(t, "stdout", out, tt.runs[len(tt.runs)-1])
+			for _, parts := range tt.wantStderr {
+				assertLineCount(t, stderr, 1, parts...)
+			}
+		})
+	}
+}
+
+func TestWorkflowRunsWatch_FailsWithExitCode1OnAnswersItCantRead(t *testing.T) {
+	tests := []struct {
+		name    string
+		runs    []string
+		wantErr string
+	}{
+		{"completed without result", []string{`{"identifier":"wfr_x","status":"COMPLETED","nodeRuns":[]}`}, "result"},
+		{"unknown result", []string{`{"identifier":"wfr_x","status":"COMPLETED","result":"WEIRD","nodeRuns":[]}`}, "WEIRD"},
+		{"no status", []string{`{"identifier":"wfr_x","nodeRuns":[]}`}, "status"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, _ := newScriptedWorkflowRunTestServer(t, tt.runs...)
+
+			out, _, err := runWatchCommand(t, server, &fakeWatchClock{}, "workflows", "runs", "watch", "wfr_x")
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := exitCode(err); got != 1 {
+				t.Errorf("expected exit code 1, got %d (%v)", got, err)
+			}
+			if !strings.Contains(err.Error(), "wfr_x") || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("expected the error to contain %q and %q, got %v", "wfr_x", tt.wantErr, err)
+			}
+			if out != "" {
+				t.Errorf("expected nothing on stdout, got %q", out)
+			}
+		})
+	}
+}
+
+func TestWorkflowRunsWatch_SurfacesAPIErrorWithExitCode1(t *testing.T) {
+	server, requests := newWorkflowTestServer(t, http.StatusNotFound, `{"ok":false,"error":"not_found","message":"Workflow run with identifier \"wfr_x\" was not found"}`)
+
+	out, _, err := runWatchCommand(t, server, &fakeWatchClock{}, "workflows", "runs", "watch", "wfr_x")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if got := exitCode(err); got != 1 {
+		t.Errorf("expected exit code 1, got %d (%v)", got, err)
+	}
+	if !strings.Contains(err.Error(), "failed to watch workflow run") || !strings.Contains(err.Error(), `Workflow run with identifier \"wfr_x\" was not found`) {
+		t.Errorf("expected the error to carry the API's message, got %v", err)
+	}
+	if len(*requests) != 1 {
+		t.Errorf("expected 1 API request, got %d", len(*requests))
+	}
+	if out != "" {
+		t.Errorf("expected nothing on stdout, got %q", out)
+	}
+}
+
+func TestWorkflowRunsWatch_TimeoutExitsWith4AndLeavesTheRunRunning(t *testing.T) {
+	server, requests := newScriptedWorkflowRunTestServer(t, watchRunInProgress)
+	clock := &fakeWatchClock{}
+
+	out, stderr, err := runWatchCommand(t, server, clock, "workflows", "runs", "watch", "wfr_x", "--timeout", "5s", "--org", "prod")
+	if got := exitCode(err); got != 4 {
+		t.Fatalf("expected exit code 4, got %d (%v)", got, err)
+	}
+	if out != "" {
+		t.Errorf("expected nothing on stdout, got %q", out)
+	}
+	if want := []time.Duration{3 * time.Second, 2 * time.Second}; !reflect.DeepEqual(clock.sleeps, want) {
+		t.Errorf("expected sleeps %v, got %v", want, clock.sleeps)
+	}
+	if len(*requests) != 3 {
+		t.Errorf("expected 3 API requests, got %d", len(*requests))
+	}
+	for _, got := range *requests {
+		if got.method != http.MethodGet {
+			t.Errorf("expected only GET requests, got %s %s", got.method, got.path)
+		}
+	}
+	assertLineCount(t, stderr, 1, "wfr_x", "keeps running", "port api workflows runs watch wfr_x --org prod")
+}
+
+func TestWorkflowRunsWatch_InterruptExitsWith130AndLeavesTheRunRunning(t *testing.T) {
+	server, requests := newScriptedWorkflowRunTestServer(t, watchRunInProgress)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clock := &fakeWatchClock{onSleep: func(int) { cancel() }}
+
+	out, stderr, err := runAPICommandWithContext(t, clock.context(ctx), server, strings.NewReader(""), "workflows", "runs", "watch", "wfr_x")
+	if got := exitCode(err); got != 130 {
+		t.Fatalf("expected exit code 130, got %d (%v)", got, err)
+	}
+	if out != "" {
+		t.Errorf("expected nothing on stdout, got %q", out)
+	}
+	for _, got := range *requests {
+		if got.method != http.MethodGet {
+			t.Errorf("expected no request but GET, got %s %s", got.method, got.path)
+		}
+	}
+	assertLineCount(t, stderr, 1, "wfr_x", "keeps running", "port api workflows runs watch wfr_x")
+}
+
+func TestWorkflowRunsWatch_PollsAtTheGivenInterval(t *testing.T) {
+	server, _ := newScriptedWorkflowRunTestServer(t, watchRunInProgress, watchRunSucceeded)
+	clock := &fakeWatchClock{}
+
+	if _, _, err := runWatchCommand(t, server, clock, "workflows", "runs", "watch", "wfr_x", "--interval", "10s"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := []time.Duration{10 * time.Second}; !reflect.DeepEqual(clock.sleeps, want) {
+		t.Errorf("expected sleeps %v, got %v", want, clock.sleeps)
+	}
+}
+
+func TestWorkflowRunsTriggerWatch_SendsOnceThenWatchesTheCreatedRun(t *testing.T) {
+	succeeded := `{"identifier":"wfr_new","status":"COMPLETED","result":"SUCCESS","nodeRuns":[]}`
+	server, requests := newScriptedWorkflowRunTestServer(t, `{"identifier":"wfr_new","status":"IN_PROGRESS","nodeRuns":[]}`, succeeded)
+
+	out, stderr, err := runWatchCommand(t, server, &fakeWatchClock{}, "workflows", "runs", "trigger", "wf_a", "--watch")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := []string{"POST /workflows/wf_a/runs", "GET /workflows/runs/wfr_new", "GET /workflows/runs/wfr_new"}
+	var got []string
+	for _, r := range *requests {
+		got = append(got, r.method+" "+r.path)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expected requests %v, got %v", want, got)
+	}
+	assertLineCount(t, stderr, 1, "Started workflow run wfr_new")
+	// assertJSONEqual fails unless stdout is one JSON document, the completed run.
+	assertJSONEqual(t, "stdout", out, succeeded)
+}
+
+func TestWorkflowRunsTriggerWatch_ExitsWithTheRunResultCode(t *testing.T) {
+	failed := `{"identifier":"wfr_new","status":"COMPLETED","result":"FAILED","nodeRuns":[]}`
+	server, _ := newScriptedWorkflowRunTestServer(t, failed)
+
+	out, _, err := runWatchCommand(t, server, &fakeWatchClock{}, "workflows", "runs", "trigger", "wf_a", "--watch")
+	if got := exitCode(err); got != 2 {
+		t.Fatalf("expected exit code 2, got %d (%v)", got, err)
+	}
+	assertJSONEqual(t, "stdout", out, failed)
+}
+
+func TestWorkflowRunsGet_NetworkErrorCountsTheRetries(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack connection: %v", err)
+			return
+		}
+		conn.Close()
+	}))
+	t.Cleanup(server.Close)
+
+	_, err := runAPICommand(t, server, "workflows", "runs", "get", "wfr_x")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "failed to execute request after 6 attempts") {
+		t.Errorf("expected the error to count 6 attempts, got %v", err)
+	}
+}
+
+func TestWorkflowRunsTriggerWatch_FailsWhenTheCreatedRunHasNoIdentifier(t *testing.T) {
+	server, requests := newWorkflowTestServer(t, http.StatusCreated, `{"ok":true,"workflowRun":{"status":"IN_PROGRESS"}}`)
+
+	out, _, err := runWatchCommand(t, server, &fakeWatchClock{}, "workflows", "runs", "trigger", "wf_a", "--watch")
+	if got := exitCode(err); err == nil || got != 1 {
+		t.Fatalf("expected an error with exit code 1, got %d (%v)", got, err)
+	}
+	if !strings.Contains(err.Error(), `"identifier"`) {
+		t.Errorf("expected the error to name the missing field, got %v", err)
+	}
+	if len(*requests) != 1 {
+		t.Errorf("expected only the trigger request, got %d", len(*requests))
+	}
+	if out != "" {
+		t.Errorf("expected nothing on stdout, got %q", out)
 	}
 }

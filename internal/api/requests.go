@@ -1532,6 +1532,56 @@ func (c *Client) GetWorkflowSelfServiceTriggers(ctx context.Context, entity *Wor
 // WorkflowRun represents a run of a Port workflow.
 type WorkflowRun map[string]interface{}
 
+// WorkflowRunNodeRun is one node run of a workflow run: its identifier, the identifier of its node, its status
+// and, once completed, its result.
+type WorkflowRunNodeRun struct {
+	Identifier     string
+	NodeIdentifier string
+	Status         string
+	Result         string
+}
+
+// stringField returns the string at key in fields, or "" when it is missing or isn't a string.
+func stringField(fields map[string]interface{}, key string) string {
+	value, _ := fields[key].(string)
+	return value
+}
+
+// Identifier returns the run's identifier, or "" when the API answer has none.
+func (r WorkflowRun) Identifier() string {
+	return stringField(r, "identifier")
+}
+
+// Status returns the run's status, or "" when the API answer has none.
+func (r WorkflowRun) Status() string {
+	return stringField(r, "status")
+}
+
+// Result returns the run's result, or "" before the run completes.
+func (r WorkflowRun) Result() string {
+	return stringField(r, "result")
+}
+
+// NodeRuns returns the run's node runs in the API's order, skipping entries that aren't objects.
+func (r WorkflowRun) NodeRuns() []WorkflowRunNodeRun {
+	items, _ := r["nodeRuns"].([]interface{})
+	nodeRuns := make([]WorkflowRunNodeRun, 0, len(items))
+	for _, item := range items {
+		fields, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		node, _ := fields["node"].(map[string]interface{})
+		nodeRuns = append(nodeRuns, WorkflowRunNodeRun{
+			Identifier:     stringField(fields, "identifier"),
+			NodeIdentifier: stringField(node, "identifier"),
+			Status:         stringField(fields, "status"),
+			Result:         stringField(fields, "result"),
+		})
+	}
+	return nodeRuns
+}
+
 // WorkflowRunsQuery holds the filters for listing workflow runs; empty fields don't filter.
 type WorkflowRunsQuery struct {
 	WorkflowIdentifiers []string

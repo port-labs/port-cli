@@ -30,8 +30,9 @@ port api workflows nodes get <id> <node-id>      # Get one node of a workflow
 port api workflows triggers list [--blueprint <id> --entity <id>] [--include-non-executable]  # List self-service triggers
 port api workflows runs list [filters] [--limit <n>]  # List runs, newest first
 port api workflows runs get <run-id>             # Get one run
+port api workflows runs watch <run-id> [--timeout <duration>] [--interval <duration>]  # Follow a run until it completes
 port api workflows runs logs <run-id>            # Get a run's logs, by node run
-port api workflows runs trigger <id> [--trigger-node <node-id>] [--inputs <file>|-]  # Start a run
+port api workflows runs trigger <id> [--trigger-node <node-id>] [--inputs <file>|-] [--watch [--timeout <duration>] [--interval <duration>]]  # Start a run
 port api workflows runs cancel <run-id> [--force]  # Cancel a run
 ```
 
@@ -53,7 +54,7 @@ port api <resource> <action> [arguments] [flags]
 
 ### Workflows
 
-The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs cancel` prints nothing on stdout and a confirmation on stderr.
+The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs cancel` prints nothing on stdout and a confirmation on stderr. `runs watch` and `runs trigger --watch` print the completed run on stdout and their progress on stderr.
 
 #### List all workflows
 ```bash
@@ -165,15 +166,17 @@ port api workflows runs logs wfr_0123456789abcdef | jq -r '.[].logs[].message'
 
 #### Trigger a workflow run
 ```bash
-port api workflows runs trigger <workflow-id> [--trigger-node <node-id>] [--inputs <file>|-] [--org <org-name>] [--format json|yaml]
+port api workflows runs trigger <workflow-id> [--trigger-node <node-id>] [--inputs <file>|-] [--watch [--timeout <duration>] [--interval <duration>]] [--org <org-name>] [--format json|yaml]
 ```
 
-Starts a run of the workflow and prints the created run (its `wfr_` identifier, status `IN_PROGRESS`), which you can follow with `runs get` or `runs logs`.
+Starts a run of the workflow and prints the created run (its `wfr_` identifier, status `IN_PROGRESS`), which you can follow with `runs watch`, `runs get` or `runs logs`.
 
 - `--inputs`: a JSON file holding the run's inputs, or `-` to read them from stdin. It must hold a JSON object; anything else (an array, a string, `null`, invalid JSON) is rejected before any request. Without `--inputs` the run gets empty inputs (`{}`).
 - `--trigger-node`: the self-service trigger node to start the run from, one of the node identifiers `port api workflows triggers list` prints. A workflow with several self-service triggers needs it; without it the API answers 422.
 
-The request is sent once and never retried, even after a network error or a 429/5xx answer, so the command can't start a duplicate run. An empty `--inputs` or `--trigger-node` is rejected before any request.
+- `--watch`: after the run starts, prints its `wfr_` identifier on stderr and follows it as [`runs watch`](#watch-a-workflow-run) does, with the same `--timeout`, `--interval`, progress and exit codes. Only the completed run is printed on stdout, not the created one. `--timeout` and `--interval` without `--watch` are rejected before any request.
+
+The request is sent once and never retried, even after a network error or a 429/5xx answer, so the command can't start a duplicate run. After such an error the run may still have started: check `port api workflows runs list --workflow <workflow-id>` before you try again. An empty `--inputs` or `--trigger-node` is rejected before any request.
 
 **Example:**
 ```bash
@@ -181,7 +184,45 @@ port api workflows runs trigger my_workflow
 port api workflows runs trigger my_workflow --inputs inputs.json
 jq -n '{env: "prod"}' | port api workflows runs trigger my_workflow --inputs -
 port api workflows runs trigger my_workflow --trigger-node my_trigger
+port api workflows runs trigger my_workflow --watch --timeout 30m
 port api workflows runs trigger my_workflow --format yaml
+```
+
+#### Watch a workflow run
+```bash
+port api workflows runs watch <run-id> [--timeout <duration>] [--interval <duration>] [--org <org-name>] [--format json|yaml]
+```
+
+Polls the run until its status is `COMPLETED`, then prints the completed run on stdout. Use it to follow a run started from the UI, an event or an earlier `runs trigger`.
+
+- `--interval`: the time between two polls, a Go duration such as `10s` (default `3s`). It must be positive.
+- `--timeout`: how long to wait, a Go duration such as `30m` (default `0`: no timeout). It must not be negative.
+
+Invalid values, and a `--format` other than `json` or `yaml`, are rejected before any request.
+
+While it waits, the command prints its progress on stderr, each line once:
+
+- every change of the run's status (`IN_PROGRESS`, `WAITING_FOR_INPUT`, `CANCELLING`, `COMPLETED`);
+- every node run as it completes, with its node run identifier, its node identifier and its result (`SUCCESS`, `FAILED`, `CANCELLED` or `CACHED`);
+- every node run waiting for input, with the command that answers it: `port api workflows runs nodes respond <node-run-id> --button <button-id>`. The watch keeps waiting until the input is given, from the CLI or the UI.
+
+When `--timeout` elapses, or on Ctrl-C, the command stops watching but doesn't cancel the run: it prints on stderr that the run keeps running and the `port api workflows runs watch <run-id>` command that resumes the watch, and nothing on stdout.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the run completed with `SUCCESS` |
+| 1 | a CLI or API error, including a `COMPLETED` run with no result |
+| 2 | the run completed with `FAILED` (the run is printed on stdout) |
+| 3 | the run completed with `CANCELLED` (the run is printed on stdout) |
+| 4 | `--timeout` elapsed (nothing on stdout) |
+| 130 | interrupted with Ctrl-C |
+
+**Example:**
+```bash
+port api workflows runs watch wfr_0123456789abcdef
+port api workflows runs watch wfr_0123456789abcdef --timeout 30m
+port api workflows runs watch wfr_0123456789abcdef --interval 10s
+port api workflows runs watch wfr_0123456789abcdef | jq -r .result
 ```
 
 #### Cancel a workflow run
