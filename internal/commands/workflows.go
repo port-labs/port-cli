@@ -68,6 +68,7 @@ func registerWorkflowsGroup() *cobra.Command {
 	}
 	runsCmd.AddCommand(registerWorkflowRunList())
 	runsCmd.AddCommand(registerWorkflowRunGet())
+	runsCmd.AddCommand(registerWorkflowRunWatch())
 	runsCmd.AddCommand(registerWorkflowRunLogs())
 	runsCmd.AddCommand(registerWorkflowRunTrigger())
 	runsCmd.AddCommand(registerWorkflowRunCancel())
@@ -263,9 +264,17 @@ port api workflows triggers list --org my-org`,
 // maxWorkflowRunsPerPage is the most runs the API returns in one page.
 const maxWorkflowRunsPerPage = 1000
 
+const (
+	workflowRunStatusCompleted       = "COMPLETED"
+	workflowRunStatusWaitingForInput = "WAITING_FOR_INPUT"
+	workflowRunResultSuccess         = "SUCCESS"
+	workflowRunResultFailed          = "FAILED"
+	workflowRunResultCancelled       = "CANCELLED"
+)
+
 var (
-	workflowRunStatuses = []string{"COMPLETED", "IN_PROGRESS", "CANCELLING", "WAITING_FOR_INPUT"}
-	workflowRunResults  = []string{"SUCCESS", "FAILED", "CANCELLED"}
+	workflowRunStatuses = []string{workflowRunStatusCompleted, "IN_PROGRESS", "CANCELLING", workflowRunStatusWaitingForInput}
+	workflowRunResults  = []string{workflowRunResultSuccess, workflowRunResultFailed, workflowRunResultCancelled}
 	workflowRunSources  = []string{"UI", "API", "EVENT", "TEST", "MCP", "WORKFLOW"}
 )
 
@@ -456,6 +465,195 @@ port api workflows runs get wfr_0123456789abcdef --org my-org`,
 	return cmd
 }
 
+// workflowRunWatchExitCodes documents the exit codes of a watch in the help of the commands that watch a run.
+const workflowRunWatchExitCodes = `  0    the run completed with SUCCESS
+  1    a CLI or API error, including a completed run with no result
+  2    the run completed with FAILED (the run is printed on stdout)
+  3    the run completed with CANCELLED (the run is printed on stdout)
+  4    --timeout elapsed (nothing is printed on stdout)
+  130  interrupted with Ctrl-C`
+
+// workflowRunWatchOptions holds how a watch polls a workflow run and prints it; org is kept for the resume line.
+type workflowRunWatchOptions struct {
+	interval time.Duration
+	timeout  time.Duration
+	format   string
+	org      string
+}
+
+// validate rejects a non-positive --interval, a negative --timeout and an unknown --format.
+func (opts workflowRunWatchOptions) validate() error {
+	if opts.interval <= 0 {
+		return fmt.Errorf("invalid value for --interval: %s. It must be positive", opts.interval)
+	}
+	if opts.timeout < 0 {
+		return fmt.Errorf("invalid value for --timeout: %s. It must not be negative", opts.timeout)
+	}
+	return validateStringEnum("--format", opts.format, outputFormats)
+}
+
+// addWorkflowRunWatchFlags adds --timeout and --interval to cmd.
+func addWorkflowRunWatchFlags(cmd *cobra.Command, opts *workflowRunWatchOptions) {
+	cmd.Flags().DurationVar(&opts.timeout, "timeout", 0, "Stop watching after this long, e.g. 30m; 0 waits until the run completes")
+	cmd.Flags().DurationVar(&opts.interval, "interval", 3*time.Second, "Time between two polls of the run, e.g. 10s")
+}
+
+// registerWorkflowRunWatch registers the workflow runs watch command.
+func registerWorkflowRunWatch() *cobra.Command {
+	var opts workflowRunWatchOptions
+
+	cmd := &cobra.Command{
+		Use:   "watch <run-id>",
+		Short: "Follow a workflow run until it completes",
+		Long: `Follow a workflow run until it completes, then print the completed run.
+
+While it waits, the command prints its progress on stderr, each line once: every change of the run's status,
+every node run as it completes with its result, and every node run waiting for input with the
+"port api workflows runs nodes respond" command that answers it. It keeps waiting while a node run waits for input.
+
+The run is polled every --interval (default 3s) until it completes or --timeout elapses (default: no timeout).
+Neither a timeout nor Ctrl-C cancels the run: both print the command that resumes the watch on stderr.
+
+Exit codes:
+` + workflowRunWatchExitCodes,
+		Args: cobra.ExactArgs(1),
+		Example: ` # follow a workflow run until it completes
+port api workflows runs watch wfr_0123456789abcdef
+
+# give up after 30 minutes (exit code 4), leaving the run running
+port api workflows runs watch wfr_0123456789abcdef --timeout 30m
+
+# poll every 10 seconds
+port api workflows runs watch wfr_0123456789abcdef --interval 10s
+
+# print only the run's result
+port api workflows runs watch wfr_0123456789abcdef | jq -r .result
+
+# follow a workflow run of another organization
+port api workflows runs watch wfr_0123456789abcdef --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := opts.validate(); err != nil {
+				return err
+			}
+
+			client, err := newWorkflowClient(cmd, opts.org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			return watchWorkflowRun(cmd, client, args[0], opts)
+		},
+	}
+
+	addWorkflowRunWatchFlags(cmd, &opts)
+	cmd.Flags().StringVar(&opts.org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&opts.format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// watchWorkflowRun polls the run until it completes, printing its progress on stderr and the completed run on
+// stdout.
+func watchWorkflowRun(cmd *cobra.Command, client *api.Client, runID string, opts workflowRunWatchOptions) error {
+	ctx := cmd.Context()
+	clock := getWatchClock(ctx)
+	var deadline time.Time
+	if opts.timeout > 0 {
+		deadline = clock.now().Add(opts.timeout)
+	}
+	lastStatus := ""
+	printedCompleted := map[string]bool{}
+	printedWaiting := map[string]bool{}
+	for {
+		run, err := client.GetWorkflowRun(ctx, runID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return stopWatchingWorkflowRun(cmd, runID, opts.org)
+			}
+			return fmt.Errorf("failed to watch workflow run: %w", err)
+		}
+		status := run.Status()
+		if status == "" {
+			return fmt.Errorf("failed to watch workflow run: the API answer for workflow run %s has no status", runID)
+		}
+		if status != lastStatus {
+			cmd.PrintErrf("Workflow run %s: %s\n", runID, status)
+			lastStatus = status
+		}
+		nodeRuns := run.NodeRuns()
+		for _, nodeRun := range nodeRuns {
+			if nodeRun.Status == workflowRunStatusCompleted && !printedCompleted[nodeRun.Identifier] {
+				cmd.PrintErrf("Node run %s (node %s) completed: %s\n", nodeRun.Identifier, nodeRun.NodeIdentifier, nodeRun.Result)
+				printedCompleted[nodeRun.Identifier] = true
+			}
+		}
+		for _, nodeRun := range nodeRuns {
+			if nodeRun.Status == workflowRunStatusWaitingForInput && !printedWaiting[nodeRun.Identifier] {
+				cmd.PrintErrf("Node run %s (node %s) is waiting for input. Answer it with: port api workflows runs nodes respond %s --button <button-id>\n",
+					nodeRun.Identifier, nodeRun.NodeIdentifier, nodeRun.Identifier)
+				printedWaiting[nodeRun.Identifier] = true
+			}
+		}
+		if status == workflowRunStatusCompleted {
+			return printCompletedWorkflowRun(run, runID, opts.format)
+		}
+		wait := opts.interval
+		if !deadline.IsZero() {
+			left := deadline.Sub(clock.now())
+			if left <= 0 {
+				printWorkflowRunResumeLine(cmd, runID, opts.org)
+				return &ExitError{Code: 4, Message: fmt.Sprintf("timed out after %s waiting for workflow run %s", opts.timeout, runID)}
+			}
+			wait = min(wait, left)
+		}
+		if err := clock.sleep(ctx, wait); err != nil {
+			if ctx.Err() != nil {
+				return stopWatchingWorkflowRun(cmd, runID, opts.org)
+			}
+			return fmt.Errorf("failed to watch workflow run: %w", err)
+		}
+	}
+}
+
+// printWorkflowRunResumeLine tells on stderr that the run keeps running and how to watch it again.
+func printWorkflowRunResumeLine(cmd *cobra.Command, runID, org string) {
+	resume := "port api workflows runs watch " + runID
+	if org != "" {
+		resume += " --org " + org
+	}
+	cmd.PrintErrf("Workflow run %s keeps running. Resume with: %s\n", runID, resume)
+}
+
+// stopWatchingWorkflowRun ends a watch the user interrupted, with the shell's exit code for an interrupt.
+func stopWatchingWorkflowRun(cmd *cobra.Command, runID, org string) error {
+	printWorkflowRunResumeLine(cmd, runID, org)
+	return &ExitError{Code: 130, Message: fmt.Sprintf("stopped watching workflow run %s", runID)}
+}
+
+// workflowRunResultExitCodes holds the exit code of each run result other than SUCCESS.
+var workflowRunResultExitCodes = map[string]int{
+	workflowRunResultFailed:    2,
+	workflowRunResultCancelled: 3,
+}
+
+// printCompletedWorkflowRun prints a completed run on stdout and returns an *ExitError for a FAILED or CANCELLED
+// result; a run without a known result prints nothing and fails.
+func printCompletedWorkflowRun(run api.WorkflowRun, runID, format string) error {
+	result := run.Result()
+	code, failed := workflowRunResultExitCodes[result]
+	if result != workflowRunResultSuccess && !failed {
+		return fmt.Errorf("failed to watch workflow run: workflow run %s is %s with an unknown result %q", runID, workflowRunStatusCompleted, result)
+	}
+	if err := formatOutput(run, format); err != nil {
+		return err
+	}
+	if failed {
+		return &ExitError{Code: code, Message: fmt.Sprintf("workflow run %s completed with result %s", runID, result)}
+	}
+	return nil
+}
+
 // registerWorkflowRunLogs registers the workflow runs logs command.
 func registerWorkflowRunLogs() *cobra.Command {
 	var org, format string
@@ -499,7 +697,9 @@ port api workflows runs logs wfr_0123456789abcdef | jq -r '.[].logs[].message'`,
 
 // registerWorkflowRunTrigger registers the workflow runs trigger command.
 func registerWorkflowRunTrigger() *cobra.Command {
-	var org, format, triggerNode, inputsPath string
+	var triggerNode, inputsPath string
+	var watch bool
+	var opts workflowRunWatchOptions
 
 	cmd := &cobra.Command{
 		Use:   "trigger <workflow-id>",
@@ -510,7 +710,13 @@ func registerWorkflowRunTrigger() *cobra.Command {
 without it the run gets empty inputs ({}).
 --trigger-node picks the self-service trigger of a workflow that has several; its node identifiers
 are the ones "port api workflows triggers list" prints.
-The request is sent once and never retried, so it can't start a duplicate run.`,
+The request is sent once and never retried, so it can't start a duplicate run.
+
+--watch then follows the created run as "port api workflows runs watch" does: it prints the run's identifier
+and its progress on stderr, and only the completed run on stdout. --timeout and --interval need --watch.
+
+Exit codes with --watch:
+` + workflowRunWatchExitCodes,
 		Args: cobra.ExactArgs(1),
 		Example: ` # start a run of a workflow whose trigger takes no inputs
 port api workflows runs trigger my_workflow
@@ -524,6 +730,9 @@ jq -n '{env: "prod"}' | port api workflows runs trigger my_workflow --inputs -
 # start a run from one trigger of a workflow that has several
 port api workflows runs trigger my_workflow --trigger-node my_trigger
 
+# start a run and wait until it completes, for at most 30 minutes
+port api workflows runs trigger my_workflow --watch --timeout 30m
+
 # print as YAML
 port api workflows runs trigger my_workflow --format yaml
 
@@ -535,12 +744,19 @@ port api workflows runs trigger my_workflow --org my-org`,
 					return fmt.Errorf("invalid value for --%s: it must not be empty", flag.name)
 				}
 			}
+			if watch {
+				if err := opts.validate(); err != nil {
+					return err
+				}
+			} else if cmd.Flags().Changed("timeout") || cmd.Flags().Changed("interval") {
+				return fmt.Errorf("--timeout and --interval require --watch")
+			}
 			inputs, err := readWorkflowRunInputs(cmd, inputsPath)
 			if err != nil {
 				return err
 			}
 
-			client, err := newWorkflowClient(cmd, org)
+			client, err := newWorkflowClient(cmd, opts.org)
 			if err != nil {
 				return err
 			}
@@ -550,15 +766,25 @@ port api workflows runs trigger my_workflow --org my-org`,
 			if err != nil {
 				return fmt.Errorf("failed to trigger workflow run: %w", err)
 			}
+			if !watch {
+				return formatOutput(result, opts.format)
+			}
 
-			return formatOutput(result, format)
+			runID := result.Identifier()
+			if runID == "" {
+				return fmt.Errorf("failed to watch workflow run: the created run has no %q field", "identifier")
+			}
+			cmd.PrintErrf("Started workflow run %s\n", runID)
+			return watchWorkflowRun(cmd, client, runID, opts)
 		},
 	}
 
 	cmd.Flags().StringVar(&triggerNode, "trigger-node", "", "Trigger node to start the run from, for a workflow with several self-service triggers")
 	cmd.Flags().StringVar(&inputsPath, "inputs", "", "Path of a JSON file holding the run's inputs (an object), or - to read them from stdin")
-	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
-	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+	cmd.Flags().BoolVar(&watch, "watch", false, "Follow the created run until it completes and print it then, instead of the created run")
+	addWorkflowRunWatchFlags(cmd, &opts)
+	cmd.Flags().StringVar(&opts.org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&opts.format, "format", "f", "json", "Output format: json, yaml")
 
 	return cmd
 }
