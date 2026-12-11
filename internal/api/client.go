@@ -178,6 +178,18 @@ func (c *Client) request(ctx context.Context, method, path string, data any, par
 
 // requestWithQuery makes an authenticated request to the Port API with a query whose keys may repeat.
 func (c *Client) requestWithQuery(ctx context.Context, method, path string, data any, query url.Values) (*http.Response, error) {
+	return c.requestWithRetries(ctx, method, path, data, query, maxRetries)
+}
+
+// requestOnce makes an authenticated request to the Port API without retrying it, for a request that must not
+// reach the server twice, such as one that starts a workflow run.
+func (c *Client) requestOnce(ctx context.Context, method, path string, data any, query url.Values) (*http.Response, error) {
+	return c.requestWithRetries(ctx, method, path, data, query, 0)
+}
+
+// requestWithRetries makes an authenticated request to the Port API, retrying network errors and retryable
+// statuses up to retries times.
+func (c *Client) requestWithRetries(ctx context.Context, method, path string, data any, query url.Values, retries int) (*http.Response, error) {
 	token, err := c.getToken(ctx)
 	if err != nil {
 		return nil, err
@@ -218,7 +230,7 @@ func (c *Client) requestWithQuery(ctx context.Context, method, path string, data
 	var resp *http.Response
 
 	// Retry logic with exponential backoff
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
 			delay := baseRetryDelay * time.Duration(1<<uint(attempt-1))
 			if delay > maxRetryDelay {
@@ -238,15 +250,15 @@ func (c *Client) requestWithQuery(ctx context.Context, method, path string, data
 
 		resp, err = c.httpClient.Do(req)
 		if err != nil {
-			if attempt == maxRetries {
-				return nil, fmt.Errorf("failed to execute request after %d attempts: %w", maxRetries+1, err)
+			if attempt == retries {
+				return nil, fmt.Errorf("failed to execute request after %d attempts: %w", retries+1, err)
 			}
 			// Retry on network errors
 			continue
 		}
 
 		// Check if status code is retryable.
-		if retryableStatuses[resp.StatusCode] && attempt < maxRetries {
+		if retryableStatuses[resp.StatusCode] && attempt < retries {
 			delay := retryAfterDelay(resp, attempt)
 			resp.Body.Close()
 			select {

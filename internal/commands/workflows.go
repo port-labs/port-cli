@@ -2,7 +2,10 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -66,6 +69,8 @@ func registerWorkflowsGroup() *cobra.Command {
 	runsCmd.AddCommand(registerWorkflowRunList())
 	runsCmd.AddCommand(registerWorkflowRunGet())
 	runsCmd.AddCommand(registerWorkflowRunLogs())
+	runsCmd.AddCommand(registerWorkflowRunTrigger())
+	runsCmd.AddCommand(registerWorkflowRunCancel())
 
 	workflowsCmd.AddCommand(registerWorkflowList())
 	workflowsCmd.AddCommand(registerWorkflowGet())
@@ -488,6 +493,143 @@ port api workflows runs logs wfr_0123456789abcdef | jq -r '.[].logs[].message'`,
 
 	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// registerWorkflowRunTrigger registers the workflow runs trigger command.
+func registerWorkflowRunTrigger() *cobra.Command {
+	var org, format, triggerNode, inputsPath string
+
+	cmd := &cobra.Command{
+		Use:   "trigger <workflow-id>",
+		Short: "Start a workflow run",
+		Long: `Start a workflow run and print the created run.
+
+--inputs reads the run's inputs from a JSON file, or from stdin with -, and must hold a JSON object;
+without it the run gets empty inputs ({}).
+--trigger-node picks the self-service trigger of a workflow that has several; its node identifiers
+are the ones "port api workflows triggers list" prints.
+The request is sent once and never retried, so it can't start a duplicate run.`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # start a run of a workflow whose trigger takes no inputs
+port api workflows runs trigger my_workflow
+
+# start a run with inputs from a file
+port api workflows runs trigger my_workflow --inputs inputs.json
+
+# start a run with inputs built in a pipe
+jq -n '{env: "prod"}' | port api workflows runs trigger my_workflow --inputs -
+
+# start a run from one trigger of a workflow that has several
+port api workflows runs trigger my_workflow --trigger-node my_trigger
+
+# print as YAML
+port api workflows runs trigger my_workflow --format yaml
+
+# start a run in another organization
+port api workflows runs trigger my_workflow --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			for _, flag := range []struct{ name, value string }{{"trigger-node", triggerNode}, {"inputs", inputsPath}} {
+				if cmd.Flags().Changed(flag.name) && flag.value == "" {
+					return fmt.Errorf("invalid value for --%s: it must not be empty", flag.name)
+				}
+			}
+			inputs, err := readWorkflowRunInputs(cmd, inputsPath)
+			if err != nil {
+				return err
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			result, err := client.TriggerWorkflowRun(cmd.Context(), args[0], triggerNode, inputs)
+			if err != nil {
+				return fmt.Errorf("failed to trigger workflow run: %w", err)
+			}
+
+			return formatOutput(result, format)
+		},
+	}
+
+	cmd.Flags().StringVar(&triggerNode, "trigger-node", "", "Trigger node to start the run from, for a workflow with several self-service triggers")
+	cmd.Flags().StringVar(&inputsPath, "inputs", "", "Path of a JSON file holding the run's inputs (an object), or - to read them from stdin")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// readWorkflowRunInputs reads the run inputs from the file at path, or from stdin when path is "-";
+// no path means no inputs.
+func readWorkflowRunInputs(cmd *cobra.Command, path string) (map[string]any, error) {
+	if path == "" {
+		return map[string]any{}, nil
+	}
+	var data []byte
+	var err error
+	source := path
+	if path == "-" {
+		source = "stdin"
+		data, err = io.ReadAll(cmd.InOrStdin())
+	} else {
+		data, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read --inputs from %s: %w", source, err)
+	}
+	var inputs map[string]any
+	if err := json.Unmarshal(data, &inputs); err != nil {
+		return nil, fmt.Errorf("invalid value for --inputs: it must hold a JSON object: %w", err)
+	}
+	// JSON null unmarshals without an error into a nil map.
+	if inputs == nil {
+		return nil, fmt.Errorf("invalid value for --inputs: it must hold a JSON object")
+	}
+	return inputs, nil
+}
+
+// registerWorkflowRunCancel registers the workflow runs cancel command.
+func registerWorkflowRunCancel() *cobra.Command {
+	var org string
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:   "cancel <run-id>",
+		Short: "Cancel a workflow run",
+		Long: `Cancel a workflow run and print a confirmation on stderr.
+
+Without --force the run is cancelling until its running nodes finish; --force fails them at once.`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # cancel a workflow run
+port api workflows runs cancel wfr_0123456789abcdef
+
+# cancel a workflow run and fail its running nodes at once
+port api workflows runs cancel wfr_0123456789abcdef --force
+
+# cancel a workflow run of another organization
+port api workflows runs cancel wfr_0123456789abcdef --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			if err := client.CancelWorkflowRun(cmd.Context(), args[0], force); err != nil {
+				return fmt.Errorf("failed to cancel workflow run: %w", err)
+			}
+
+			cmd.PrintErrf("✓ Cancellation requested for workflow run '%s'\n", args[0])
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&force, "force", false, "Fail the run's running nodes at once instead of waiting for them")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 
 	return cmd
 }
