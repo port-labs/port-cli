@@ -291,8 +291,8 @@ port api workflows update my_workflow --data my_workflow.json --org my-org`,
 			if err != nil {
 				return err
 			}
-			// The API updates the workflow the path names and ignores the body's identifier, so a different one
-			// would silently change another workflow than the file describes.
+			// The API updates the workflow the path names and ignores the body's identifier, so a mismatch would
+			// silently change a different workflow than the file names.
 			if identifier, ok := definition["identifier"]; !ok {
 				definition["identifier"] = workflowID
 			} else if identifier != workflowID {
