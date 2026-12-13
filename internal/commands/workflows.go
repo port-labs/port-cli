@@ -72,6 +72,7 @@ func registerWorkflowsGroup() *cobra.Command {
 	runsCmd.AddCommand(registerWorkflowRunLogs())
 	runsCmd.AddCommand(registerWorkflowRunTrigger())
 	runsCmd.AddCommand(registerWorkflowRunCancel())
+	runsCmd.AddCommand(registerWorkflowRunUpdate())
 
 	nodeRunsCmd := &cobra.Command{
 		Use:   "nodes",
@@ -79,6 +80,9 @@ func registerWorkflowsGroup() *cobra.Command {
 	}
 	nodeRunsCmd.AddCommand(registerWorkflowNodeRunResponders())
 	nodeRunsCmd.AddCommand(registerWorkflowNodeRunRespond())
+	nodeRunsCmd.AddCommand(registerWorkflowNodeRunUpdate())
+	nodeRunsCmd.AddCommand(registerWorkflowNodeRunLogs())
+	nodeRunsCmd.AddCommand(registerWorkflowNodeRunWriteLogs())
 	runsCmd.AddCommand(nodeRunsCmd)
 
 	workflowsCmd.AddCommand(registerWorkflowList())
@@ -799,12 +803,17 @@ port api workflows runs trigger my_workflow --org my-org`,
 	return cmd
 }
 
-// readWorkflowRunInputs reads the run inputs from the file at path, or from stdin when path is "-";
+// readWorkflowRunInputs reads the --inputs JSON object from the file at path, or from stdin when path is "-";
 // no path means no inputs.
 func readWorkflowRunInputs(cmd *cobra.Command, path string) (map[string]any, error) {
 	if path == "" {
 		return map[string]any{}, nil
 	}
+	return readJSONFlagFile[map[string]any](cmd, "inputs", path)
+}
+
+// readFlagFile reads the file at path, or stdin when path is "-", for the flag named flagName.
+func readFlagFile(cmd *cobra.Command, flagName, path string) ([]byte, error) {
 	var data []byte
 	var err error
 	source := path
@@ -815,17 +824,33 @@ func readWorkflowRunInputs(cmd *cobra.Command, path string) (map[string]any, err
 		data, err = os.ReadFile(path)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to read --inputs from %s: %w", source, err)
+		return nil, fmt.Errorf("failed to read --%s from %s: %w", flagName, source, err)
 	}
-	var inputs map[string]any
-	if err := json.Unmarshal(data, &inputs); err != nil {
-		return nil, fmt.Errorf("invalid value for --inputs: it must hold a JSON object: %w", err)
+	return data, nil
+}
+
+// readJSONFlagFile reads the JSON object or array that the file at path, or stdin when path is "-", holds for
+// the flag named flagName.
+func readJSONFlagFile[T map[string]any | []any](cmd *cobra.Command, flagName, path string) (T, error) {
+	var zero T
+	kind := "object"
+	if _, isArray := any(zero).([]any); isArray {
+		kind = "array"
 	}
-	// JSON null unmarshals without an error into a nil map.
-	if inputs == nil {
-		return nil, fmt.Errorf("invalid value for --inputs: it must hold a JSON object")
+	data, err := readFlagFile(cmd, flagName, path)
+	if err != nil {
+		return zero, err
 	}
-	return inputs, nil
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return zero, fmt.Errorf("invalid value for --%s: it must hold a JSON %s: %w", flagName, kind, err)
+	}
+	// JSON null decodes to nil, which isn't a T either.
+	value, ok := decoded.(T)
+	if !ok {
+		return zero, fmt.Errorf("invalid value for --%s: it must hold a JSON %s", flagName, kind)
+	}
+	return value, nil
 }
 
 // registerWorkflowRunCancel registers the workflow runs cancel command.
@@ -865,6 +890,94 @@ port api workflows runs cancel wfr_0123456789abcdef --org my-org`,
 	}
 
 	cmd.Flags().BoolVar(&force, "force", false, "Fail the run's running nodes at once instead of waiting for them")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+
+	return cmd
+}
+
+// registerWorkflowRunUpdate registers the workflow runs update command.
+func registerWorkflowRunUpdate() *cobra.Command {
+	var org, summary, summaryPath string
+	var clearSummary bool
+
+	cmd := &cobra.Command{
+		Use:   "update <run-id>",
+		Short: "Set or clear the markdown summary of a workflow run",
+		Long: `Set the markdown summary of a workflow run, or clear it, and print a confirmation on stderr.
+
+The run identifier is the wfr_ identifier of the run, for example the one a webhook node sends its executor.
+Exactly one of --summary, --summary-file and --clear is required. --summary-file reads the summary from a file,
+or from stdin with -. An empty summary is rejected: use --clear to remove one. The API takes up to 10,000
+characters, after trimming whitespace.
+Each update replaces the summary, so the request is retried on a network error or a 429/5xx answer.`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # set the summary of a workflow run
+port api workflows runs update wfr_0123456789abcdef --summary "## Deployed to production"
+
+# set the summary from a markdown file
+port api workflows runs update wfr_0123456789abcdef --summary-file report.md
+
+# set the summary built in a pipe
+./build-report.sh | port api workflows runs update "$RUN_ID" --summary-file -
+
+# clear the summary
+port api workflows runs update wfr_0123456789abcdef --clear
+
+# update a workflow run of another organization
+port api workflows runs update wfr_0123456789abcdef --summary "Done" --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var newSummary *string
+			switch {
+			case cmd.Flags().Changed("clear"):
+				if !clearSummary {
+					return fmt.Errorf("invalid value for --clear: it must be true; use --summary or --summary-file to set the summary")
+				}
+			case cmd.Flags().Changed("summary-file"):
+				if summaryPath == "" {
+					return fmt.Errorf("invalid value for --summary-file: it must not be empty")
+				}
+				data, err := readFlagFile(cmd, "summary-file", summaryPath)
+				if err != nil {
+					return err
+				}
+				fileSummary := string(data)
+				newSummary = &fileSummary
+			default:
+				newSummary = &summary
+			}
+			// The API trims the summary and clears it when nothing is left, so a blank one would silently clear it.
+			if newSummary != nil && strings.TrimSpace(*newSummary) == "" {
+				flagName := "--summary"
+				if cmd.Flags().Changed("summary-file") {
+					flagName = "--summary-file"
+				}
+				return fmt.Errorf("invalid value for %s: the summary must not be empty; use --clear to remove the summary", flagName)
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			if err := client.UpdateWorkflowRun(cmd.Context(), args[0], newSummary); err != nil {
+				return fmt.Errorf("failed to update workflow run: %w", err)
+			}
+
+			if newSummary == nil {
+				cmd.PrintErrf("✓ Cleared the summary of workflow run '%s'\n", args[0])
+			} else {
+				cmd.PrintErrf("✓ Updated the summary of workflow run '%s'\n", args[0])
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&summary, "summary", "", "Markdown summary of the run")
+	cmd.Flags().StringVar(&summaryPath, "summary-file", "", "Path of a file holding the markdown summary, or - to read it from stdin")
+	cmd.Flags().BoolVar(&clearSummary, "clear", false, "Remove the run's summary")
+	cmd.MarkFlagsOneRequired("summary", "summary-file", "clear")
+	cmd.MarkFlagsMutuallyExclusive("summary", "summary-file", "clear")
 	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 
 	return cmd
@@ -983,6 +1096,210 @@ port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --o
 	cmd.Flags().StringVar(&button, "button", "", "Button to answer with: one of the input node's outlet identifiers")
 	cmd.MarkFlagRequired("button")
 	cmd.Flags().StringVar(&inputsPath, "inputs", "", "Path of a JSON file holding the answer's form inputs (an object), or - to read them from stdin")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+
+	return cmd
+}
+
+// registerWorkflowNodeRunUpdate registers the workflow runs nodes update command.
+func registerWorkflowNodeRunUpdate() *cobra.Command {
+	var org, dataPath string
+
+	cmd := &cobra.Command{
+		Use:   "update <node-run-id>",
+		Short: "Update a workflow node run, such as completing it with a result",
+		Long: `Update a workflow node run with the JSON object --data holds and print a confirmation on stderr.
+
+The node run identifier is the wfnr_ identifier a webhook node sends its executor, or a "nodeRuns[].identifier"
+of "port api workflows runs get".
+--data reads the update from a JSON file, or from stdin with -, and must hold a JSON object. It is sent unchanged;
+the API takes these fields:
+  status               COMPLETED or IN_PROGRESS
+  result               SUCCESS or FAILED; a COMPLETED status needs one, an IN_PROGRESS one has none
+  output               an object the next nodes of the workflow read
+  externalRunId        the identifier of the run in the executor's system
+  links                up to 3 URLs
+  statusLabel          the node run's status label
+  workflowStatusLabel  the workflow run's status label
+The API checks the fields and answers 422 when they don't fit, and 409 when the node run is already completed.
+The request is retried on a network error or a 429/5xx answer, so a retry of a COMPLETED update whose answer was
+lost can get a 409 although the update worked: check with "port api workflows runs get".`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # complete a node run with a result from a file
+port api workflows runs nodes update wfnr_0123456789abcdef --data update.json
+
+# in a webhook node's executor: complete the node run with an output built in a pipe
+jq -n --arg url "$DEPLOY_URL" '{status: "COMPLETED", result: "SUCCESS", output: {url: $url}}' \
+  | port api workflows runs nodes update "$NODE_RUN_ID" --data -
+
+# fail a node run with a link to the logs
+jq -n '{status: "COMPLETED", result: "FAILED", links: ["https://ci.example.com/runs/42"]}' \
+  | port api workflows runs nodes update wfnr_0123456789abcdef --data -
+
+# update a node run of another organization
+port api workflows runs nodes update wfnr_0123456789abcdef --data update.json --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if dataPath == "" {
+				return fmt.Errorf("invalid value for --data: it must not be empty")
+			}
+			update, err := readJSONFlagFile[map[string]any](cmd, "data", dataPath)
+			if err != nil {
+				return err
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			if err := client.UpdateWorkflowNodeRun(cmd.Context(), args[0], update); err != nil {
+				return fmt.Errorf("failed to update workflow node run: %w", err)
+			}
+
+			cmd.PrintErrf("✓ Updated workflow node run '%s'\n", args[0])
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&dataPath, "data", "", "Path of a JSON file holding the update (an object), or - to read it from stdin")
+	cmd.MarkFlagRequired("data")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+
+	return cmd
+}
+
+// registerWorkflowNodeRunLogs registers the workflow runs nodes logs command.
+func registerWorkflowNodeRunLogs() *cobra.Command {
+	var org, format string
+
+	cmd := &cobra.Command{
+		Use:   "logs <node-run-id>",
+		Short: "Get the logs of a workflow node run",
+		Long: `Print the log entries of a workflow node run as an array, each with level, message, createdAt and updatedAt.
+
+The node run identifier is the wfnr_ identifier a webhook node sends its executor, or a "nodeRuns[].identifier"
+of "port api workflows runs get". "port api workflows runs logs" prints the logs of every node run of a run.`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # get the logs of a workflow node run
+port api workflows runs nodes logs wfnr_0123456789abcdef
+
+# print as YAML
+port api workflows runs nodes logs wfnr_0123456789abcdef --format yaml
+
+# print only the log messages
+port api workflows runs nodes logs wfnr_0123456789abcdef | jq -r '.[].message'
+
+# get the logs of a node run of another organization
+port api workflows runs nodes logs wfnr_0123456789abcdef --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateStringEnum("--format", format, outputFormats); err != nil {
+				return err
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			result, err := client.GetWorkflowNodeRunLogs(cmd.Context(), args[0])
+			if err != nil {
+				return fmt.Errorf("failed to get workflow node run logs: %w", err)
+			}
+
+			return formatOutput(result, format)
+		},
+	}
+
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// workflowNodeRunLogLevels are the levels the API takes for a node run log entry.
+var workflowNodeRunLogLevels = []string{"DEBUG", "INFO", "WARN", "ERROR"}
+
+// registerWorkflowNodeRunWriteLogs registers the workflow runs nodes write-logs command.
+func registerWorkflowNodeRunWriteLogs() *cobra.Command {
+	var org, message, level, dataPath string
+
+	cmd := &cobra.Command{
+		Use:   "write-logs <node-run-id>",
+		Short: "Write log entries to a workflow node run",
+		Long: `Append log entries to a workflow node run and print a confirmation on stderr.
+
+The node run identifier is the wfnr_ identifier a webhook node sends its executor, or a "nodeRuns[].identifier"
+of "port api workflows runs get".
+--message writes one entry at --level (default INFO). --data instead reads a JSON array of entries, each with
+"level" and "message", from a file, or from stdin with -, and sends them as they are.
+The request is sent once and never retried, so a retry can't write the entries twice. After a network error
+they may already be written: check with "port api workflows runs nodes logs" before you try again.`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # in a webhook node's executor: log progress to the node run
+port api workflows runs nodes write-logs "$NODE_RUN_ID" --message "Deploying" --level INFO
+
+# log an error
+port api workflows runs nodes write-logs wfnr_0123456789abcdef --message "Rollout failed" --level ERROR
+
+# write several entries from a file
+port api workflows runs nodes write-logs wfnr_0123456789abcdef --data logs.json
+
+# write entries built in a pipe
+jq -n '[{level: "INFO", message: "Built"}, {level: "INFO", message: "Pushed"}]' \
+  | port api workflows runs nodes write-logs wfnr_0123456789abcdef --data -
+
+# write logs to a node run of another organization
+port api workflows runs nodes write-logs wfnr_0123456789abcdef --message "Done" --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var entries []any
+			if cmd.Flags().Changed("data") {
+				if dataPath == "" {
+					return fmt.Errorf("invalid value for --data: it must not be empty")
+				}
+				var err error
+				if entries, err = readJSONFlagFile[[]any](cmd, "data", dataPath); err != nil {
+					return err
+				}
+				if len(entries) == 0 {
+					return fmt.Errorf("invalid value for --data: it must hold at least one log entry")
+				}
+			} else {
+				if message == "" {
+					return fmt.Errorf("invalid value for --message: it must not be empty")
+				}
+				if err := validateStringEnum("--level", level, workflowNodeRunLogLevels); err != nil {
+					return err
+				}
+				entries = []any{map[string]any{"level": level, "message": message}}
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			if err := client.WriteWorkflowNodeRunLogs(cmd.Context(), args[0], entries); err != nil {
+				return fmt.Errorf("failed to write workflow node run logs: %w", err)
+			}
+
+			noun := "entries"
+			if len(entries) == 1 {
+				noun = "entry"
+			}
+			cmd.PrintErrf("✓ Wrote %d log %s to workflow node run '%s'\n", len(entries), noun, args[0])
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&message, "message", "", "Message of the one log entry to write")
+	cmd.Flags().StringVar(&level, "level", "INFO", "Level of the --message entry: "+strings.Join(workflowNodeRunLogLevels, ", "))
+	cmd.Flags().StringVar(&dataPath, "data", "", "Path of a JSON file holding the log entries (an array), or - to read them from stdin")
+	cmd.MarkFlagsOneRequired("message", "data")
+	cmd.MarkFlagsMutuallyExclusive("message", "data")
+	cmd.MarkFlagsMutuallyExclusive("level", "data")
 	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 
 	return cmd

@@ -136,6 +136,8 @@ const (
 	runBody          = `{"ok":true,"workflowRun":{"identifier":"wfr_x","status":"COMPLETED","result":"SUCCESS","nodeRuns":[{"identifier":"wfnr_a"}]}}`
 	runLogsBody      = `{"logs":[{"nodeRunIdentifier":"wfnr_a","logs":[{"level":"INFO","message":"started","createdAt":"2026-12-01T00:00:00.123Z","updatedAt":"2026-12-01T00:00:00.123Z"}]}]}`
 	runLogsJSON      = `[{"nodeRunIdentifier":"wfnr_a","logs":[{"level":"INFO","message":"started","createdAt":"2026-12-01T00:00:00.123Z","updatedAt":"2026-12-01T00:00:00.123Z"}]}]`
+	nodeRunLogsBody  = `{"logs":[{"level":"INFO","message":"started","createdAt":"2026-12-01T00:00:00.123Z","updatedAt":"2026-12-01T00:00:00.123Z"},{"level":"ERROR","message":"failed","createdAt":"2026-12-01T00:00:01Z","updatedAt":"2026-12-01T00:00:01Z"}]}`
+	nodeRunLogsJSON  = `[{"level":"INFO","message":"started","createdAt":"2026-12-01T00:00:00.123Z","updatedAt":"2026-12-01T00:00:00.123Z"},{"level":"ERROR","message":"failed","createdAt":"2026-12-01T00:00:01Z","updatedAt":"2026-12-01T00:00:01Z"}]`
 )
 
 func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
@@ -248,6 +250,22 @@ func TestWorkflowsReadCommands_SendRequestAndPrintUnwrappedJSON(t *testing.T) {
 			args:      []string{"workflows", "runs", "logs", "wfr_x"},
 			response:  `{"logs":[]}`,
 			wantPath:  "/workflows/runs/wfr_x/logs",
+			wantQuery: url.Values{},
+			wantJSON:  `[]`,
+		},
+		{
+			name:      "runs nodes logs",
+			args:      []string{"workflows", "runs", "nodes", "logs", "wfnr_a"},
+			response:  nodeRunLogsBody,
+			wantPath:  "/workflows/nodes/runs/wfnr_a/logs",
+			wantQuery: url.Values{},
+			wantJSON:  nodeRunLogsJSON,
+		},
+		{
+			name:      "runs nodes logs empty",
+			args:      []string{"workflows", "runs", "nodes", "logs", "wfnr_a"},
+			response:  `{"logs":[]}`,
+			wantPath:  "/workflows/nodes/runs/wfnr_a/logs",
 			wantQuery: url.Values{},
 			wantJSON:  `[]`,
 		},
@@ -484,6 +502,163 @@ func TestWorkflowRunNodesRespond_SendsTheAnswer(t *testing.T) {
 	}
 }
 
+func TestWorkflowRunsUpdate_SendsTheSummary(t *testing.T) {
+	summaryFile := writeInputsFile(t, "## Report\n\nAll good")
+
+	tests := []struct {
+		name       string
+		args       []string
+		stdin      string
+		wantBody   string
+		wantStderr string
+	}{
+		{"with a summary", []string{"--summary", "## Done"}, "", `{"summary":"## Done"}`, "Updated"},
+		{"with a summary file", []string{"--summary-file", summaryFile}, "", `{"summary":"## Report\n\nAll good"}`, "Updated"},
+		{"with a summary from stdin", []string{"--summary-file", "-"}, "# From stdin", `{"summary":"# From stdin"}`, "Updated"},
+		{"clear", []string{"--clear"}, "", `{"summary":null}`, "Cleared"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newWorkflowTestServer(t, http.StatusOK, `{"ok":true}`)
+
+			args := append([]string{"workflows", "runs", "update", "wfr_a"}, tt.args...)
+			out, stderr, err := runAPICommandWithIO(t, server, strings.NewReader(tt.stdin), args...)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(*requests) != 1 {
+				t.Fatalf("expected 1 API request, got %d", len(*requests))
+			}
+			got := (*requests)[0]
+			if got.method != http.MethodPatch || got.path != "/workflows/runs/wfr_a" {
+				t.Errorf("expected PATCH /workflows/runs/wfr_a, got %s %s", got.method, got.path)
+			}
+			assertJSONEqual(t, "request body", string(got.body), tt.wantBody)
+			if out != "" {
+				t.Errorf("expected nothing on stdout, got %q", out)
+			}
+			assertLineCount(t, stderr, 1, tt.wantStderr, "wfr_a")
+		})
+	}
+}
+
+func TestWorkflowRunNodesUpdate_SendsTheFileObjectUnchanged(t *testing.T) {
+	update := `{"status":"COMPLETED","result":"SUCCESS","output":{"url":"https://example.com","n":2},"links":["https://ci.example.com/1"],"statusLabel":"Deployed","customField":true}`
+	updateFile := writeInputsFile(t, update)
+
+	tests := []struct {
+		name  string
+		args  []string
+		stdin string
+	}{
+		{"from a file", []string{"--data", updateFile}, ""},
+		{"from stdin", []string{"--data", "-"}, update},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newWorkflowTestServer(t, http.StatusOK, `{"ok":true}`)
+
+			args := append([]string{"workflows", "runs", "nodes", "update", "wfnr_a"}, tt.args...)
+			out, stderr, err := runAPICommandWithIO(t, server, strings.NewReader(tt.stdin), args...)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(*requests) != 1 {
+				t.Fatalf("expected 1 API request, got %d", len(*requests))
+			}
+			got := (*requests)[0]
+			if got.method != http.MethodPatch || got.path != "/workflows/nodes/runs/wfnr_a" {
+				t.Errorf("expected PATCH /workflows/nodes/runs/wfnr_a, got %s %s", got.method, got.path)
+			}
+			assertJSONEqual(t, "request body", string(got.body), update)
+			if out != "" {
+				t.Errorf("expected nothing on stdout, got %q", out)
+			}
+			assertLineCount(t, stderr, 1, "Updated", "wfnr_a")
+		})
+	}
+}
+
+func TestWorkflowRunNodesWriteLogs_SendsTheLogEntries(t *testing.T) {
+	entries := `[{"level":"INFO","message":"Deploying"},{"level":"WARN","message":"Slow rollout"}]`
+	entriesFile := writeInputsFile(t, entries)
+
+	tests := []struct {
+		name       string
+		args       []string
+		stdin      string
+		wantBody   string
+		wantStderr string
+	}{
+		{"one message at INFO by default", []string{"--message", "hi"}, "", `{"logs":[{"level":"INFO","message":"hi"}]}`, "1 log entry"},
+		{"one message at a level", []string{"--message", "boom", "--level", "ERROR"}, "", `{"logs":[{"level":"ERROR","message":"boom"}]}`, "1 log entry"},
+		{"entries from a file", []string{"--data", entriesFile}, "", `{"logs":` + entries + `}`, "2 log entries"},
+		{"entries from stdin", []string{"--data", "-"}, entries, `{"logs":` + entries + `}`, "2 log entries"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, requests := newWorkflowTestServer(t, http.StatusOK, `{"ok":true}`)
+
+			args := append([]string{"workflows", "runs", "nodes", "write-logs", "wfnr_a"}, tt.args...)
+			out, stderr, err := runAPICommandWithIO(t, server, strings.NewReader(tt.stdin), args...)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(*requests) != 1 {
+				t.Fatalf("expected 1 API request, got %d", len(*requests))
+			}
+			got := (*requests)[0]
+			if got.method != http.MethodPost || got.path != "/workflows/nodes/runs/wfnr_a/logs" {
+				t.Errorf("expected POST /workflows/nodes/runs/wfnr_a/logs, got %s %s", got.method, got.path)
+			}
+			assertJSONEqual(t, "request body", string(got.body), tt.wantBody)
+			if out != "" {
+				t.Errorf("expected nothing on stdout, got %q", out)
+			}
+			assertLineCount(t, stderr, 1, tt.wantStderr, "wfnr_a")
+		})
+	}
+}
+
+func TestWorkflowRunsUpdate_RetriesARetryableStatus(t *testing.T) {
+	var patches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		if r.Method != http.MethodPatch {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			return
+		}
+		if patches.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"ok":false,"error":"unavailable","message":"Service unavailable"}`)
+			return
+		}
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(server.Close)
+
+	out, stderr, err := runAPICommandWithIO(t, server, strings.NewReader(""), "workflows", "runs", "update", "wfr_a", "--summary", "Done")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := patches.Load(); got != 2 {
+		t.Errorf("expected 2 PATCH requests, got %d", got)
+	}
+	if out != "" {
+		t.Errorf("expected nothing on stdout, got %q", out)
+	}
+	assertLineCount(t, stderr, 1, "Updated", "wfr_a")
+}
+
 func TestWorkflowsWriteCommands_SendOnce(t *testing.T) {
 	commands := []struct {
 		name        string
@@ -492,6 +667,7 @@ func TestWorkflowsWriteCommands_SendOnce(t *testing.T) {
 	}{
 		{"runs trigger", []string{"workflows", "runs", "trigger", "wf_a"}, "failed to trigger workflow run"},
 		{"runs nodes respond", []string{"workflows", "runs", "nodes", "respond", "wfnr_a", "--button", "approve"}, "failed to respond to input node run"},
+		{"runs nodes write-logs", []string{"workflows", "runs", "nodes", "write-logs", "wfnr_a", "--message", "hi"}, "failed to write workflow node run logs"},
 	}
 	answers := []struct {
 		name    string
@@ -584,6 +760,11 @@ func TestWorkflowsCommands_SurfaceAPIErrors(t *testing.T) {
 	notResponder := `{"ok":false,"error":"forbidden","message":"You are not a responder of this input node run"}`
 	notWaiting := `{"ok":false,"error":"conflict","message":"Workflow node run wfnr_x is not waiting for input"}`
 	respond := []string{"workflows", "runs", "nodes", "respond", "wfnr_x", "--button", "approve"}
+	nodeRunCompleted := `{"ok":false,"error":"conflict","message":"Workflow node run wfnr_x is already completed"}`
+	invalidNodeRunUpdate := `{"ok":false,"error":"invalid_request","message":"result is required when status is COMPLETED"}`
+	invalidLogLevel := `{"ok":false,"error":"invalid_request","message":"logs[0].level must be one of DEBUG, INFO, WARN, ERROR"}`
+	nodeUpdate := []string{"workflows", "runs", "nodes", "update", "wfnr_x", "--data", writeInputsFile(t, `{"status":"COMPLETED"}`)}
+	writeLogs := []string{"workflows", "runs", "nodes", "write-logs", "wfnr_x", "--data", writeInputsFile(t, `[{"level":"TRACE","message":"hi"}]`)}
 
 	tests := []struct {
 		name        string
@@ -607,6 +788,12 @@ func TestWorkflowsCommands_SurfaceAPIErrors(t *testing.T) {
 		{"runs nodes respond button not an outlet", respond, http.StatusBadRequest, unknownButton, "failed to respond to input node run", `Button \"approve\" is not one of the input node's outlets`},
 		{"runs nodes respond not a responder", respond, http.StatusForbidden, notResponder, "failed to respond to input node run", "You are not a responder of this input node run"},
 		{"runs nodes respond no longer waiting", respond, http.StatusConflict, notWaiting, "failed to respond to input node run", "Workflow node run wfnr_x is not waiting for input"},
+		{"runs update not found", []string{"workflows", "runs", "update", "x", "--summary", "Done"}, http.StatusNotFound, runNotFound, "failed to update workflow run", `Workflow run with identifier \"x\" was not found`},
+		{"runs nodes update already completed", nodeUpdate, http.StatusConflict, nodeRunCompleted, "failed to update workflow node run", "Workflow node run wfnr_x is already completed"},
+		{"runs nodes update invalid", nodeUpdate, http.StatusUnprocessableEntity, invalidNodeRunUpdate, "failed to update workflow node run", "result is required when status is COMPLETED"},
+		{"runs nodes logs not found", []string{"workflows", "runs", "nodes", "logs", "wfnr_x"}, http.StatusNotFound, nodeRunNotFound, "failed to get workflow node run logs", `Workflow node run with identifier \"wfnr_x\" was not found`},
+		{"runs nodes write-logs already completed", writeLogs, http.StatusConflict, nodeRunCompleted, "failed to write workflow node run logs", "Workflow node run wfnr_x is already completed"},
+		{"runs nodes write-logs invalid", writeLogs, http.StatusUnprocessableEntity, invalidLogLevel, "failed to write workflow node run logs", "logs[0].level must be one of DEBUG, INFO, WARN, ERROR"},
 	}
 
 	for _, tt := range tests {
@@ -645,6 +832,7 @@ func TestWorkflowsCommands_FailOnMissingEnvelopeField(t *testing.T) {
 		{"runs logs", []string{"workflows", "runs", "logs", "x"}, "failed to get workflow run logs", `"logs"`},
 		{"runs trigger", []string{"workflows", "runs", "trigger", "x"}, "failed to trigger workflow run", `"workflowRun"`},
 		{"runs nodes responders", []string{"workflows", "runs", "nodes", "responders", "x"}, "failed to get input node run responders", `"evaluatedResponders"`},
+		{"runs nodes logs", []string{"workflows", "runs", "nodes", "logs", "x"}, "failed to get workflow node run logs", `"logs"`},
 	}
 
 	for _, tt := range tests {
@@ -709,6 +897,27 @@ func TestWorkflowRunNodesResponders_YAMLFormat(t *testing.T) {
 	}
 }
 
+func TestWorkflowRunNodesLogs_YAMLFormat(t *testing.T) {
+	server, _ := newWorkflowTestServer(t, http.StatusOK, nodeRunLogsBody)
+
+	out, err := runAPICommand(t, server, "workflows", "runs", "nodes", "logs", "wfnr_a", "--format", "yaml")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got any
+	if err := yaml.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("stdout is not YAML: %v\n%s", err, out)
+	}
+	var want any
+	if err := json.Unmarshal([]byte(nodeRunLogsJSON), &want); err != nil {
+		t.Fatalf("bad expected JSON in test: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expected the logs array as YAML, got:\n%s", out)
+	}
+}
+
 func TestWorkflowsCommands_EscapeIdentifiersInPath(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -724,6 +933,10 @@ func TestWorkflowsCommands_EscapeIdentifiersInPath(t *testing.T) {
 		{"runs cancel", []string{"workflows", "runs", "cancel", "a b/c"}, `{"ok":true}`, "/workflows/runs/a%20b%2Fc/cancel"},
 		{"runs nodes responders", []string{"workflows", "runs", "nodes", "responders", "a b/c"}, respondersBody, "/workflows/nodes/runs/a%20b%2Fc/responders"},
 		{"runs nodes respond", []string{"workflows", "runs", "nodes", "respond", "a b/c", "--button", "approve"}, `{"ok":true}`, "/workflows/nodes/runs/a%20b%2Fc/responses"},
+		{"runs update", []string{"workflows", "runs", "update", "a b/c", "--clear"}, `{"ok":true}`, "/workflows/runs/a%20b%2Fc"},
+		{"runs nodes update", []string{"workflows", "runs", "nodes", "update", "a b/c", "--data", writeInputsFile(t, `{"status":"IN_PROGRESS"}`)}, `{"ok":true}`, "/workflows/nodes/runs/a%20b%2Fc"},
+		{"runs nodes logs", []string{"workflows", "runs", "nodes", "logs", "a b/c"}, nodeRunLogsBody, "/workflows/nodes/runs/a%20b%2Fc/logs"},
+		{"runs nodes write-logs", []string{"workflows", "runs", "nodes", "write-logs", "a b/c", "--message", "hi"}, `{"ok":true}`, "/workflows/nodes/runs/a%20b%2Fc/logs"},
 	}
 
 	for _, tt := range tests {
@@ -771,6 +984,14 @@ func TestWorkflowsCommands_RejectWrongArgumentCount(t *testing.T) {
 		{"runs nodes responders with two ids", []string{"workflows", "runs", "nodes", "responders", "a", "b"}},
 		{"runs nodes respond without id", []string{"workflows", "runs", "nodes", "respond", "--button", "approve"}},
 		{"runs nodes respond with two ids", []string{"workflows", "runs", "nodes", "respond", "a", "b", "--button", "approve"}},
+		{"runs update without id", []string{"workflows", "runs", "update", "--clear"}},
+		{"runs update with two ids", []string{"workflows", "runs", "update", "a", "b", "--clear"}},
+		{"runs nodes update without id", []string{"workflows", "runs", "nodes", "update", "--data", "-"}},
+		{"runs nodes update with two ids", []string{"workflows", "runs", "nodes", "update", "a", "b", "--data", "-"}},
+		{"runs nodes logs without id", []string{"workflows", "runs", "nodes", "logs"}},
+		{"runs nodes logs with two ids", []string{"workflows", "runs", "nodes", "logs", "a", "b"}},
+		{"runs nodes write-logs without id", []string{"workflows", "runs", "nodes", "write-logs", "--message", "hi"}},
+		{"runs nodes write-logs with two ids", []string{"workflows", "runs", "nodes", "write-logs", "a", "b", "--message", "hi"}},
 	}
 
 	for _, tt := range tests {
@@ -862,6 +1083,16 @@ func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
 		return append(slices.Clone(respond), "approve", "--inputs", writeInputsFile(t, content))
 	}
 
+	runUpdate := []string{"workflows", "runs", "update", "wfr_a"}
+	nodeUpdate := []string{"workflows", "runs", "nodes", "update", "wfnr_a"}
+	nodeUpdateWithData := func(content string) []string {
+		return append(slices.Clone(nodeUpdate), "--data", writeInputsFile(t, content))
+	}
+	writeLogs := []string{"workflows", "runs", "nodes", "write-logs", "wfnr_a"}
+	writeLogsWithData := func(content string) []string {
+		return append(slices.Clone(writeLogs), "--data", writeInputsFile(t, content))
+	}
+
 	tests := []struct {
 		name    string
 		args    []string
@@ -903,6 +1134,30 @@ func TestWorkflowsCommands_RejectInvalidFlagsBeforeAnyRequest(t *testing.T) {
 		{"runs nodes respond inputs null", respondWithInputs(`null`), []string{"--inputs", "JSON object"}},
 		{"runs nodes respond empty inputs", append(slices.Clone(respond), "approve", "--inputs", ""), []string{"--inputs", "must not be empty"}},
 		{"runs nodes responders unknown format", []string{"workflows", "runs", "nodes", "responders", "wfnr_a", "--format", "xml"}, []string{"--format", "xml"}},
+		{"runs update without a summary flag", runUpdate, []string{"summary", "summary-file", "clear"}},
+		{"runs update summary and clear", append(slices.Clone(runUpdate), "--summary", "x", "--clear"), []string{"summary", "clear"}},
+		{"runs update summary and summary file", append(slices.Clone(runUpdate), "--summary", "x", "--summary-file", "-"), []string{"summary", "summary-file"}},
+		{"runs update empty summary", append(slices.Clone(runUpdate), "--summary", ""), []string{"--summary", "must not be empty", "--clear"}},
+		{"runs update blank summary", append(slices.Clone(runUpdate), "--summary", "  "), []string{"--summary", "must not be empty"}},
+		{"runs update empty summary file", append(slices.Clone(runUpdate), "--summary-file", writeInputsFile(t, "\n")), []string{"--summary-file", "must not be empty"}},
+		{"runs update empty summary file path", append(slices.Clone(runUpdate), "--summary-file", ""), []string{"--summary-file", "must not be empty"}},
+		{"runs update summary file missing", append(slices.Clone(runUpdate), "--summary-file", filepath.Join(t.TempDir(), "missing.md")), []string{"--summary-file", "missing.md"}},
+		{"runs update clear false", append(slices.Clone(runUpdate), "--clear=false"), []string{"--clear"}},
+		{"runs nodes update without data", nodeUpdate, []string{"data"}},
+		{"runs nodes update empty data", append(slices.Clone(nodeUpdate), "--data", ""), []string{"--data", "must not be empty"}},
+		{"runs nodes update data array", nodeUpdateWithData(`[1]`), []string{"--data", "JSON object"}},
+		{"runs nodes update data string", nodeUpdateWithData(`"x"`), []string{"--data", "JSON object"}},
+		{"runs nodes update data null", nodeUpdateWithData(`null`), []string{"--data", "JSON object"}},
+		{"runs nodes write-logs without message or data", writeLogs, []string{"message", "data"}},
+		{"runs nodes write-logs message and data", append(slices.Clone(writeLogs), "--message", "hi", "--data", "-"), []string{"message", "data"}},
+		{"runs nodes write-logs level with data", append(slices.Clone(writeLogs), "--level", "ERROR", "--data", "-"), []string{"level", "data"}},
+		{"runs nodes write-logs lower-case level", append(slices.Clone(writeLogs), "--message", "hi", "--level", "info"), []string{"--level", "info", "DEBUG, INFO, WARN, ERROR"}},
+		{"runs nodes write-logs empty message", append(slices.Clone(writeLogs), "--message", ""), []string{"--message", "must not be empty"}},
+		{"runs nodes write-logs empty data", append(slices.Clone(writeLogs), "--data", ""), []string{"--data", "must not be empty"}},
+		{"runs nodes write-logs data object", writeLogsWithData(`{}`), []string{"--data", "JSON array"}},
+		{"runs nodes write-logs data null", writeLogsWithData(`null`), []string{"--data", "JSON array"}},
+		{"runs nodes write-logs data empty array", writeLogsWithData(`[]`), []string{"--data", "at least one log entry"}},
+		{"runs nodes logs unknown format", []string{"workflows", "runs", "nodes", "logs", "wfnr_a", "--format", "xml"}, []string{"--format", "xml"}},
 	}
 
 	for _, tt := range tests {
