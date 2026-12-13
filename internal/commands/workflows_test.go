@@ -27,11 +27,13 @@ type recordedRequest struct {
 	path        string
 	escapedPath string
 	query       url.Values
+	contentType string
 	body        []byte
 }
 
 // newWorkflowTestServer answers /auth/access_token and replies to every other request with status and body,
-// recording those requests.
+// recording those requests. Like the workflow-service, it rejects a POST, PUT, PATCH or DELETE whose body is
+// empty but whose content type is JSON.
 func newWorkflowTestServer(t *testing.T, status int, body string) (*httptest.Server, *[]recordedRequest) {
 	t.Helper()
 	var requests []recordedRequest
@@ -44,7 +46,13 @@ func newWorkflowTestServer(t *testing.T, status int, body string) (*httptest.Ser
 		if err != nil {
 			t.Errorf("read request body: %v", err)
 		}
-		requests = append(requests, recordedRequest{method: r.Method, path: r.URL.Path, escapedPath: r.URL.EscapedPath(), query: r.URL.Query(), body: reqBody})
+		contentType := r.Header.Get("Content-Type")
+		requests = append(requests, recordedRequest{method: r.Method, path: r.URL.Path, escapedPath: r.URL.EscapedPath(), query: r.URL.Query(), contentType: contentType, body: reqBody})
+		if r.Method != http.MethodGet && len(reqBody) == 0 && strings.HasPrefix(contentType, "application/json") {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"statusCode":400,"code":"FST_ERR_CTP_EMPTY_JSON_BODY","error":"Bad Request","message":"Body cannot be empty when content-type is set to 'application/json'"}`)
+			return
+		}
 		w.WriteHeader(status)
 		io.WriteString(w, body)
 	}))
@@ -426,6 +434,9 @@ func TestWorkflowRunsTriggerAndCancel_SendRequest(t *testing.T) {
 				if len(got.body) != 0 {
 					t.Errorf("expected no request body, got %s", got.body)
 				}
+				if got.contentType != "" {
+					t.Errorf("expected no Content-Type without a body, got %q", got.contentType)
+				}
 			} else {
 				assertJSONEqual(t, "request body", string(got.body), tt.wantBody)
 			}
@@ -626,6 +637,9 @@ func TestWorkflowsDelete_DeletesWithoutConfirmationWhenForcedOrYes(t *testing.T)
 			got := (*requests)[0]
 			if got.method != http.MethodDelete || got.path != "/workflows/my_wf" {
 				t.Errorf("expected DELETE /workflows/my_wf, got %s %s", got.method, got.path)
+			}
+			if len(got.body) != 0 || got.contentType != "" {
+				t.Errorf("expected no body and no Content-Type, got body %q with Content-Type %q", got.body, got.contentType)
 			}
 			if out != "" {
 				t.Errorf("expected nothing on stdout, got %q", out)

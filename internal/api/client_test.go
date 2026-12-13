@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -218,6 +219,54 @@ func TestClient_request(t *testing.T) {
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("Expected status 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestClient_request_SendsContentTypeOnlyWithABody(t *testing.T) {
+	tests := []struct {
+		name            string
+		method          string
+		data            any
+		wantContentType string
+		wantBody        string
+	}{
+		{"POST with a body", http.MethodPost, map[string]string{"x": "y"}, "application/json", `{"x":"y"}`},
+		{"POST without a body", http.MethodPost, nil, "", ""},
+		{"DELETE without a body", http.MethodDelete, nil, "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotContentType, gotBody string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/auth/access_token" {
+					json.NewEncoder(w).Encode(TokenResponse{AccessToken: "test-token", ExpiresIn: 3600})
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request body: %v", err)
+				}
+				gotContentType = r.Header.Get("Content-Type")
+				gotBody = string(body)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			client := NewClient(ClientOpts{ClientID: "test-id", ClientSecret: "test-secret", APIURL: server.URL, Timeout: 0})
+			resp, err := client.request(context.Background(), tt.method, "/test", tt.data, nil)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if gotContentType != tt.wantContentType {
+				t.Errorf("expected Content-Type %q, got %q", tt.wantContentType, gotContentType)
+			}
+			if gotBody != tt.wantBody {
+				t.Errorf("expected body %q, got %q", tt.wantBody, gotBody)
+			}
+		})
 	}
 }
 
