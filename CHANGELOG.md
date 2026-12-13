@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 - `port api workflows runs logs <run-id>` prints a workflow run's logs grouped by node run, with `--org` and `--format json|yaml`.
 - `port api workflows runs trigger <workflow-id>` starts a workflow run with inputs from a JSON file or stdin (`--inputs <file>|-`, `{}` without it) and an optional trigger node (`--trigger-node`), and prints the created run; it is sent once and never retried, so it can't start a duplicate run. `port api workflows runs cancel <run-id>` cancels a run (`--force` fails its running nodes at once). Both take `--org`; `trigger` takes `--format json|yaml`.
 - `port api workflows runs watch <run-id>` and `port api workflows runs trigger --watch` follow a workflow run until it completes. Progress goes to stderr: status changes, each node run as it completes, and each node run waiting for input with the command that answers it. The completed run goes to stdout. The exit code reflects the result: 0 `SUCCESS`, 2 `FAILED`, 3 `CANCELLED`, 4 when `--timeout` elapses, 130 on Ctrl-C, 1 for a CLI or API error. `--interval` (default 3s) and `--timeout` (default none) take Go durations; neither a timeout nor Ctrl-C cancels the run.
+- `port api workflows runs nodes responders <node-run-id>` lists the users, roles and teams that may answer an input node run (`--org`, `--format json|yaml`); `port api workflows runs nodes respond <node-run-id> --button <button-id>` answers it with one of the input node's outlet identifiers and optional form inputs from a JSON file or stdin (`--inputs <file>|-`, `{}` without it), sent once and never retried, with `--org`.
 
 ### Fixed
 
@@ -21,6 +22,7 @@ All notable changes to this project will be documented in this file.
 - `port api workflows runs list` sends `--created-after` / `--created-before` with their fractional seconds instead of truncating them to whole seconds, so a bound copied from a run's `createdAt` filters at that exact instant.
 - `port api workflows runs list` rejects an empty `--created-by` and an empty value in `--workflow`, `--status`, `--result` or `--source` before sending a request, and reports invalid `--status`, `--result` and `--source` values in that order.
 - `port api workflows runs trigger`'s network error no longer says "after 1 attempts" for a request it sends once.
+- `port api workflows runs watch` and `runs trigger --watch` help and docs now say that with `--json-errors` the error is also printed as a JSON document on stdout, after the run when there is one.
 
 ## 0.5.0
 

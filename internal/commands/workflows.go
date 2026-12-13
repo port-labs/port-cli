@@ -73,6 +73,14 @@ func registerWorkflowsGroup() *cobra.Command {
 	runsCmd.AddCommand(registerWorkflowRunTrigger())
 	runsCmd.AddCommand(registerWorkflowRunCancel())
 
+	nodeRunsCmd := &cobra.Command{
+		Use:   "nodes",
+		Short: "Workflow node run operations",
+	}
+	nodeRunsCmd.AddCommand(registerWorkflowNodeRunResponders())
+	nodeRunsCmd.AddCommand(registerWorkflowNodeRunRespond())
+	runsCmd.AddCommand(nodeRunsCmd)
+
 	workflowsCmd.AddCommand(registerWorkflowList())
 	workflowsCmd.AddCommand(registerWorkflowGet())
 	workflowsCmd.AddCommand(nodesCmd)
@@ -470,8 +478,10 @@ const workflowRunWatchExitCodes = `  0    the run completed with SUCCESS
   1    a CLI or API error, including a completed run with no result
   2    the run completed with FAILED (the run is printed on stdout)
   3    the run completed with CANCELLED (the run is printed on stdout)
-  4    --timeout elapsed (nothing is printed on stdout)
-  130  interrupted with Ctrl-C`
+  4    --timeout elapsed (the run isn't printed)
+  130  interrupted with Ctrl-C (the run isn't printed)
+
+With --json-errors, the error is also printed as a JSON document on stdout, after the run when there is one.`
 
 // workflowRunWatchOptions holds how a watch polls a workflow run and prints it; org is kept for the resume line.
 type workflowRunWatchOptions struct {
@@ -603,7 +613,7 @@ func watchWorkflowRun(cmd *cobra.Command, client *api.Client, runID string, opts
 			left := deadline.Sub(clock.now())
 			if left <= 0 {
 				printWorkflowRunResumeLine(cmd, runID, opts.org)
-				return &ExitError{Code: 4, Message: fmt.Sprintf("timed out after %s waiting for workflow run %s", opts.timeout, runID)}
+				return &ExitError{Code: exitCodeWatchTimeout, Message: fmt.Sprintf("timed out after %s waiting for workflow run %s", opts.timeout, runID)}
 			}
 			wait = min(wait, left)
 		}
@@ -628,13 +638,13 @@ func printWorkflowRunResumeLine(cmd *cobra.Command, runID, org string) {
 // stopWatchingWorkflowRun ends a watch the user interrupted, with the shell's exit code for an interrupt.
 func stopWatchingWorkflowRun(cmd *cobra.Command, runID, org string) error {
 	printWorkflowRunResumeLine(cmd, runID, org)
-	return &ExitError{Code: 130, Message: fmt.Sprintf("stopped watching workflow run %s", runID)}
+	return &ExitError{Code: exitCodeInterrupted, Message: fmt.Sprintf("stopped watching workflow run %s", runID)}
 }
 
 // workflowRunResultExitCodes holds the exit code of each run result other than SUCCESS.
 var workflowRunResultExitCodes = map[string]int{
-	workflowRunResultFailed:    2,
-	workflowRunResultCancelled: 3,
+	workflowRunResultFailed:    exitCodeRunFailed,
+	workflowRunResultCancelled: exitCodeRunCancelled,
 }
 
 // printCompletedWorkflowRun prints a completed run on stdout and returns an *ExitError for a FAILED or CANCELLED
@@ -855,6 +865,124 @@ port api workflows runs cancel wfr_0123456789abcdef --org my-org`,
 	}
 
 	cmd.Flags().BoolVar(&force, "force", false, "Fail the run's running nodes at once instead of waiting for them")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+
+	return cmd
+}
+
+// registerWorkflowNodeRunResponders registers the workflow runs nodes responders command.
+func registerWorkflowNodeRunResponders() *cobra.Command {
+	var org, format string
+
+	cmd := &cobra.Command{
+		Use:   "responders <node-run-id>",
+		Short: "List who may answer an input node run",
+		Long: `List the users, roles and teams that may answer an input node run, as an object with "users",
+"roles" and "teams".
+
+The node run identifier is the wfnr_ identifier "port api workflows runs watch" prints for a node run waiting
+for input, or a "nodeRuns[].identifier" of "port api workflows runs get".
+"port api workflows runs nodes respond" answers the node run with one of the input node's buttons: its outlet
+identifiers ("config.outlets[].identifier"), which "port api workflows nodes get <workflow-id> <node-id>" prints.`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # list who may answer an input node run
+port api workflows runs nodes responders wfnr_0123456789abcdef
+
+# print as YAML
+port api workflows runs nodes responders wfnr_0123456789abcdef --format yaml
+
+# print only the users
+port api workflows runs nodes responders wfnr_0123456789abcdef | jq -r '.users[]'
+
+# list who may answer an input node run of another organization
+port api workflows runs nodes responders wfnr_0123456789abcdef --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateStringEnum("--format", format, outputFormats); err != nil {
+				return err
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			result, err := client.GetWorkflowNodeRunResponders(cmd.Context(), args[0])
+			if err != nil {
+				return fmt.Errorf("failed to get input node run responders: %w", err)
+			}
+
+			return formatOutput(result, format)
+		},
+	}
+
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// registerWorkflowNodeRunRespond registers the workflow runs nodes respond command.
+func registerWorkflowNodeRunRespond() *cobra.Command {
+	var org, button, inputsPath string
+
+	cmd := &cobra.Command{
+		Use:   "respond <node-run-id>",
+		Short: "Answer an input node run",
+		Long: `Answer an input node run with one of its buttons and print a confirmation on stderr.
+
+The node run identifier is the wfnr_ identifier "port api workflows runs watch" prints for a node run waiting
+for input, or a "nodeRuns[].identifier" of "port api workflows runs get".
+--button is one of the input node's outlet identifiers ("config.outlets[].identifier"), which
+"port api workflows nodes get <workflow-id> <node-id>" prints.
+--inputs reads the answer's form inputs from a JSON file, or from stdin with -, and must hold a JSON object;
+without it the answer has empty inputs ({}). The API checks them against the input node's form.
+"port api workflows runs nodes responders" lists who may answer.
+The request is sent once and never retried, so an answer can't be counted twice.`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # approve an input node run
+port api workflows runs nodes respond wfnr_0123456789abcdef --button approve
+
+# reject an input node run
+port api workflows runs nodes respond wfnr_0123456789abcdef --button reject
+
+# answer with the inputs of the node's form from a file
+port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --inputs inputs.json
+
+# answer with inputs built in a pipe
+jq -n '{reason: "looks good"}' | port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --inputs -
+
+# answer an input node run of another organization
+port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			for _, flag := range []struct{ name, value string }{{"button", button}, {"inputs", inputsPath}} {
+				if cmd.Flags().Changed(flag.name) && flag.value == "" {
+					return fmt.Errorf("invalid value for --%s: it must not be empty", flag.name)
+				}
+			}
+			inputs, err := readWorkflowRunInputs(cmd, inputsPath)
+			if err != nil {
+				return err
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			if err := client.RespondToWorkflowNodeRun(cmd.Context(), args[0], button, inputs); err != nil {
+				return fmt.Errorf("failed to respond to input node run: %w", err)
+			}
+
+			cmd.PrintErrf("✓ Responded '%s' to input node run '%s'\n", button, args[0])
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&button, "button", "", "Button to answer with: one of the input node's outlet identifiers")
+	cmd.MarkFlagRequired("button")
+	cmd.Flags().StringVar(&inputsPath, "inputs", "", "Path of a JSON file holding the answer's form inputs (an object), or - to read them from stdin")
 	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 
 	return cmd

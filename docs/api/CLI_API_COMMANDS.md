@@ -34,6 +34,8 @@ port api workflows runs watch <run-id> [--timeout <duration>] [--interval <durat
 port api workflows runs logs <run-id>            # Get a run's logs, by node run
 port api workflows runs trigger <id> [--trigger-node <node-id>] [--inputs <file>|-] [--watch [--timeout <duration>] [--interval <duration>]]  # Start a run
 port api workflows runs cancel <run-id> [--force]  # Cancel a run
+port api workflows runs nodes responders <node-run-id>  # List who may answer an input node run
+port api workflows runs nodes respond <node-run-id> --button <button-id> [--inputs <file>|-]  # Answer an input node run
 ```
 
 ### Common Flags
@@ -54,7 +56,7 @@ port api <resource> <action> [arguments] [flags]
 
 ### Workflows
 
-The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs cancel` prints nothing on stdout and a confirmation on stderr. `runs watch` and `runs trigger --watch` print the completed run on stdout and their progress on stderr.
+The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs nodes responders` prints the responders object (`users`, `roles`, `teams`). `runs cancel` and `runs nodes respond` print nothing on stdout and a confirmation on stderr. `runs watch` and `runs trigger --watch` print the completed run on stdout and their progress on stderr.
 
 #### List all workflows
 ```bash
@@ -204,9 +206,9 @@ While it waits, the command prints its progress on stderr, each line once:
 
 - every change of the run's status (`IN_PROGRESS`, `WAITING_FOR_INPUT`, `CANCELLING`, `COMPLETED`);
 - every node run as it completes, with its node run identifier, its node identifier and its result (`SUCCESS`, `FAILED`, `CANCELLED` or `CACHED`);
-- every node run waiting for input, with the command that answers it: `port api workflows runs nodes respond <node-run-id> --button <button-id>`. The watch keeps waiting until the input is given, from the CLI or the UI.
+- every node run waiting for input, with the command that [answers it](#answer-an-input-node-run): `port api workflows runs nodes respond <node-run-id> --button <button-id>`. The watch keeps waiting until the input is given, from the CLI or the UI.
 
-When `--timeout` elapses, or on Ctrl-C, the command stops watching but doesn't cancel the run: it prints on stderr that the run keeps running and the `port api workflows runs watch <run-id>` command that resumes the watch, and nothing on stdout.
+When `--timeout` elapses, or on Ctrl-C, the command stops watching but doesn't cancel the run: it prints on stderr that the run keeps running and the `port api workflows runs watch <run-id>` command that resumes the watch, and doesn't print the run.
 
 | Exit code | Meaning |
 |---|---|
@@ -214,8 +216,10 @@ When `--timeout` elapses, or on Ctrl-C, the command stops watching but doesn't c
 | 1 | a CLI or API error, including a `COMPLETED` run with no result |
 | 2 | the run completed with `FAILED` (the run is printed on stdout) |
 | 3 | the run completed with `CANCELLED` (the run is printed on stdout) |
-| 4 | `--timeout` elapsed (nothing on stdout) |
-| 130 | interrupted with Ctrl-C |
+| 4 | `--timeout` elapsed (the run isn't printed) |
+| 130 | interrupted with Ctrl-C (the run isn't printed) |
+
+With `--json-errors`, the error is also printed as a JSON document on stdout, after the run when there is one, as for every command: a timeout or Ctrl-C prints only the error document, and a `FAILED` or `CANCELLED` run is followed by it.
 
 **Example:**
 ```bash
@@ -236,6 +240,48 @@ Asks the API to cancel the run and prints a confirmation on stderr, nothing on s
 ```bash
 port api workflows runs cancel wfr_0123456789abcdef
 port api workflows runs cancel wfr_0123456789abcdef --force
+```
+
+#### List the responders of an input node run
+```bash
+port api workflows runs nodes responders <node-run-id> [--org <org-name>] [--format json|yaml]
+```
+
+Prints who may [answer](#answer-an-input-node-run) an input node run: an object with `users` (emails), `roles` (role names) and `teams` (each with `identifier` and `title`). The node run identifier is the `wfnr_` identifier [`runs watch`](#watch-a-workflow-run) prints for a node run waiting for input, or a `nodeRuns[].identifier` of `runs get`. A `--format` other than `json` or `yaml` is rejected before any request.
+
+**Example:**
+```bash
+port api workflows runs nodes responders wfnr_0123456789abcdef
+port api workflows runs nodes responders wfnr_0123456789abcdef --format yaml
+port api workflows runs nodes responders wfnr_0123456789abcdef | jq -r '.users[]'
+```
+
+#### Answer an input node run
+```bash
+port api workflows runs nodes respond <node-run-id> --button <button-id> [--inputs <file>|-] [--org <org-name>]
+```
+
+Answers an input (approval) node run that waits for input and prints a confirmation on stderr, nothing on stdout. The node run identifier is the one [`runs nodes responders`](#list-the-responders-of-an-input-node-run) takes.
+
+- `--button` (required): one of the input node's outlet identifiers (`config.outlets[].identifier`), which [`port api workflows nodes get <workflow-id> <node-id>`](#get-a-specific-workflow-node) prints. A missing or empty `--button` is rejected before any request.
+- `--inputs`: a JSON file holding the inputs of the node's form, or `-` to read them from stdin, checked as `runs trigger --inputs` is. Without `--inputs` the answer has empty inputs (`{}`).
+
+The request is sent once and never retried, even after a network error or a 429/5xx answer, since a retried answer could be counted twice or refused after the first one worked. After such an error check the run with `runs get` before you answer again.
+
+The API refuses an answer with its message:
+
+- 400: the button isn't one of the input node's outlets, or the caller has no email (as some service accounts);
+- 403: the caller isn't one of the node run's responders;
+- 404: the node run doesn't exist;
+- 409: the node run no longer waits for input;
+- 422: the inputs don't match the node's form.
+
+**Example:**
+```bash
+port api workflows runs nodes respond wfnr_0123456789abcdef --button approve
+port api workflows runs nodes respond wfnr_0123456789abcdef --button reject
+port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --inputs inputs.json
+jq -n '{reason: "looks good"}' | port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --inputs -
 ```
 
 ### Blueprints

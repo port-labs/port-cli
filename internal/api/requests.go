@@ -1750,3 +1750,52 @@ func (c *Client) CancelWorkflowRun(ctx context.Context, runID string, force bool
 	}
 	return resp.Body.Close()
 }
+
+// WorkflowNodeRunResponders holds who may answer an input node run: users by email, roles and teams.
+type WorkflowNodeRunResponders struct {
+	Users []string                       `json:"users" yaml:"users"`
+	Roles []string                       `json:"roles" yaml:"roles"`
+	Teams []WorkflowNodeRunResponderTeam `json:"teams" yaml:"teams"`
+}
+
+// WorkflowNodeRunResponderTeam is a team that may answer an input node run.
+type WorkflowNodeRunResponderTeam struct {
+	Identifier string  `json:"identifier" yaml:"identifier"`
+	Title      *string `json:"title,omitempty" yaml:"title,omitempty"`
+}
+
+// GetWorkflowNodeRunResponders retrieves the users, roles and teams that may answer an input node run.
+func (c *Client) GetWorkflowNodeRunResponders(ctx context.Context, nodeRunID string) (WorkflowNodeRunResponders, error) {
+	resp, err := c.request(ctx, "GET", fmt.Sprintf("/workflows/nodes/runs/%s/responders", url.PathEscape(nodeRunID)), nil, nil)
+	if err != nil {
+		return WorkflowNodeRunResponders{}, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		EvaluatedResponders *WorkflowNodeRunResponders `json:"evaluatedResponders"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return WorkflowNodeRunResponders{}, fmt.Errorf("failed to decode input node run responders: %w", err)
+	}
+	if result.EvaluatedResponders == nil {
+		return WorkflowNodeRunResponders{}, missingFieldError("evaluatedResponders")
+	}
+
+	return *result.EvaluatedResponders, nil
+}
+
+// RespondToWorkflowNodeRun answers an input node run with one of its node's buttons (outlet identifiers) and
+// the inputs of its form.
+func (c *Client) RespondToWorkflowNodeRun(ctx context.Context, nodeRunID, buttonID string, inputs map[string]any) error {
+	if inputs == nil {
+		inputs = map[string]any{}
+	}
+	body := map[string]any{"buttonIdentifier": buttonID, "inputs": inputs}
+	// A retry of an answer that reached the server could be counted twice, or refused with a 409 after it worked.
+	resp, err := c.requestOnce(ctx, "POST", fmt.Sprintf("/workflows/nodes/runs/%s/responses", url.PathEscape(nodeRunID)), body, nil)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
