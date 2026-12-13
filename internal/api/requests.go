@@ -1751,6 +1751,68 @@ func (c *Client) CancelWorkflowRun(ctx context.Context, runID string, force bool
 	return resp.Body.Close()
 }
 
+// UpdateWorkflowRun replaces the markdown summary of a workflow run; a nil summary clears it.
+func (c *Client) UpdateWorkflowRun(ctx context.Context, runID string, summary *string) error {
+	body := struct {
+		Summary *string `json:"summary"`
+	}{Summary: summary}
+	resp, err := c.request(ctx, "PATCH", fmt.Sprintf("/workflows/runs/%s", url.PathEscape(runID)), body, nil)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// UpdateWorkflowNodeRun updates a workflow node run with update, such as its status, result and output.
+func (c *Client) UpdateWorkflowNodeRun(ctx context.Context, nodeRunID string, update map[string]any) error {
+	resp, err := c.request(ctx, "PATCH", fmt.Sprintf("/workflows/nodes/runs/%s", url.PathEscape(nodeRunID)), update, nil)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// WorkflowNodeRunLog is one log entry of a workflow node run.
+type WorkflowNodeRunLog struct {
+	Level     string `json:"level" yaml:"level"`
+	Message   string `json:"message" yaml:"message"`
+	CreatedAt string `json:"createdAt" yaml:"createdAt"`
+	UpdatedAt string `json:"updatedAt" yaml:"updatedAt"`
+}
+
+// GetWorkflowNodeRunLogs retrieves the log entries of a workflow node run.
+func (c *Client) GetWorkflowNodeRunLogs(ctx context.Context, nodeRunID string) ([]WorkflowNodeRunLog, error) {
+	resp, err := c.request(ctx, "GET", fmt.Sprintf("/workflows/nodes/runs/%s/logs", url.PathEscape(nodeRunID)), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		Logs []WorkflowNodeRunLog `json:"logs"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode workflow node run logs: %w", err)
+	}
+	// An empty array decodes to a non-nil slice; only an absent or null field leaves it nil.
+	if result.Logs == nil {
+		return nil, missingFieldError("logs")
+	}
+
+	return result.Logs, nil
+}
+
+// WriteWorkflowNodeRunLogs appends log entries, each with a level and a message, to a workflow node run.
+func (c *Client) WriteWorkflowNodeRunLogs(ctx context.Context, nodeRunID string, logs []any) error {
+	body := map[string]any{"logs": logs}
+	// A retry of a write that reached the server would append the entries twice.
+	resp, err := c.requestOnce(ctx, "POST", fmt.Sprintf("/workflows/nodes/runs/%s/logs", url.PathEscape(nodeRunID)), body, nil)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
 // WorkflowNodeRunResponders holds who may answer an input node run: users by email, roles and teams.
 type WorkflowNodeRunResponders struct {
 	Users []string                       `json:"users" yaml:"users"`

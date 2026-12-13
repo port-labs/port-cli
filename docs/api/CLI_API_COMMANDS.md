@@ -36,6 +36,10 @@ port api workflows runs trigger <id> [--trigger-node <node-id>] [--inputs <file>
 port api workflows runs cancel <run-id> [--force]  # Cancel a run
 port api workflows runs nodes responders <node-run-id>  # List who may answer an input node run
 port api workflows runs nodes respond <node-run-id> --button <button-id> [--inputs <file>|-]  # Answer an input node run
+port api workflows runs update <run-id> (--summary <markdown> | --summary-file <file>|- | --clear)  # Set or clear a run's summary
+port api workflows runs nodes update <node-run-id> --data <file>|-  # Update a node run (status, result, output, ...)
+port api workflows runs nodes logs <node-run-id>  # Get a node run's logs
+port api workflows runs nodes write-logs <node-run-id> (--message <text> [--level <level>] | --data <file>|-)  # Write logs to a node run
 ```
 
 ### Common Flags
@@ -56,7 +60,7 @@ port api <resource> <action> [arguments] [flags]
 
 ### Workflows
 
-The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs nodes responders` prints the responders object (`users`, `roles`, `teams`). `runs cancel` and `runs nodes respond` print nothing on stdout and a confirmation on stderr. `runs watch` and `runs trigger --watch` print the completed run on stdout and their progress on stderr.
+The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs nodes responders` prints the responders object (`users`, `roles`, `teams`), and `runs nodes logs` the node run's log entries as an array. `runs cancel`, `runs nodes respond`, `runs update`, `runs nodes update` and `runs nodes write-logs` print nothing on stdout and a confirmation on stderr. `runs watch` and `runs trigger --watch` print the completed run on stdout and their progress on stderr.
 
 #### List all workflows
 ```bash
@@ -282,6 +286,84 @@ port api workflows runs nodes respond wfnr_0123456789abcdef --button approve
 port api workflows runs nodes respond wfnr_0123456789abcdef --button reject
 port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --inputs inputs.json
 jq -n '{reason: "looks good"}' | port api workflows runs nodes respond wfnr_0123456789abcdef --button approve --inputs -
+```
+
+#### Update a workflow run's summary
+```bash
+port api workflows runs update <run-id> (--summary <markdown> | --summary-file <file>|- | --clear) [--org <org-name>]
+```
+
+Replaces the run's markdown summary, or removes it, and prints a confirmation on stderr, nothing on stdout. The run identifier is the `wfr_` identifier of the run, for example the one a webhook node sends its executor.
+
+- `--summary`: the markdown summary.
+- `--summary-file`: a file holding the markdown summary, or `-` to read it from stdin, read as [`runs trigger --inputs`](#trigger-a-workflow-run) is but not parsed as JSON.
+- `--clear`: removes the summary.
+
+Exactly one of the three is required. An empty or blank summary is rejected before any request, since the API would read it as a clear: use `--clear` to remove the summary. The API takes up to 10,000 characters after trimming whitespace and answers 422 for a longer one; 403 and 404 come with the API's message. Each update replaces the summary, so the request is retried on a network error or a 429/5xx answer.
+
+**Example:**
+```bash
+port api workflows runs update wfr_0123456789abcdef --summary "## Deployed to production"
+port api workflows runs update wfr_0123456789abcdef --summary-file report.md
+./build-report.sh | port api workflows runs update "$RUN_ID" --summary-file -
+port api workflows runs update wfr_0123456789abcdef --clear
+```
+
+#### Update a workflow node run
+```bash
+port api workflows runs nodes update <node-run-id> --data <file>|- [--org <org-name>]
+```
+
+Sends the JSON object `--data` holds to the node run unchanged and prints a confirmation on stderr, nothing on stdout. A webhook node's executor uses it to report back, for example to complete its node run with a result. The node run identifier is the `wfnr_` identifier the webhook node sends its executor, or a `nodeRuns[].identifier` of `runs get`.
+
+- `--data` (required): a JSON file holding the update, or `-` to read it from stdin, checked as [`runs trigger --inputs`](#trigger-a-workflow-run) is: it must hold a JSON object.
+
+The API takes `status` (`COMPLETED` or `IN_PROGRESS`), `result` (`SUCCESS` or `FAILED`; a `COMPLETED` status needs one, an `IN_PROGRESS` one has none), `output` (an object the next nodes read), `externalRunId`, `links` (up to 3 URLs), `statusLabel` and `workflowStatusLabel`. It refuses an update with its message: 404 when the node run doesn't exist, 409 when it is already completed, 422 when the fields don't fit.
+
+The request is retried on a network error or a 429/5xx answer. A retry of a `COMPLETED` update whose answer was lost can get a 409 although the update worked: check the node run with `runs get` before you fail.
+
+**Example:**
+```bash
+port api workflows runs nodes update wfnr_0123456789abcdef --data update.json
+jq -n --arg url "$DEPLOY_URL" '{status: "COMPLETED", result: "SUCCESS", output: {url: $url}}' \
+  | port api workflows runs nodes update "$NODE_RUN_ID" --data -
+```
+
+#### Get the logs of a workflow node run
+```bash
+port api workflows runs nodes logs <node-run-id> [--org <org-name>] [--format json|yaml]
+```
+
+Prints the node run's log entries as an array, each with `level`, `message`, `createdAt` and `updatedAt`; a node run that logged nothing prints `[]`. [`runs logs`](#get-the-logs-of-a-workflow-run) prints the logs of every node run of a run. A `--format` other than `json` or `yaml` is rejected before any request; a missing node run fails with the API's 404 message.
+
+**Example:**
+```bash
+port api workflows runs nodes logs wfnr_0123456789abcdef
+port api workflows runs nodes logs wfnr_0123456789abcdef --format yaml
+port api workflows runs nodes logs wfnr_0123456789abcdef | jq -r '.[].message'
+```
+
+#### Write logs to a workflow node run
+```bash
+port api workflows runs nodes write-logs <node-run-id> (--message <text> [--level DEBUG|INFO|WARN|ERROR] | --data <file>|-) [--org <org-name>]
+```
+
+Appends log entries to the node run and prints a confirmation on stderr, nothing on stdout. The node run identifier is the one [`runs nodes update`](#update-a-workflow-node-run) takes.
+
+- `--message`: writes one entry with this message, at `--level` (`DEBUG`, `INFO`, `WARN` or `ERROR`, in upper case; default `INFO`).
+- `--data`: a JSON file holding an array of entries, each with `level` and `message`, or `-` to read it from stdin, read as [`runs trigger --inputs`](#trigger-a-workflow-run) is. The entries are sent as they are.
+
+One of `--message` and `--data` is required, they exclude each other, and `--level` goes only with `--message`. An empty `--message`, an unknown `--level`, and a `--data` that isn't a JSON array or holds no entry are rejected before any request. The API refuses the entries with its message: 404 when the node run doesn't exist, 409 when it is already completed, 400 or 422 when an entry doesn't fit.
+
+The request is sent once and never retried, even after a network error or a 429/5xx answer, since a retried write would append the entries twice. After such an error check with `runs nodes logs` before you write again.
+
+**Example:**
+```bash
+port api workflows runs nodes write-logs "$NODE_RUN_ID" --message "Deploying" --level INFO
+port api workflows runs nodes write-logs wfnr_0123456789abcdef --message "Rollout failed" --level ERROR
+port api workflows runs nodes write-logs wfnr_0123456789abcdef --data logs.json
+jq -n '[{level: "INFO", message: "Built"}, {level: "INFO", message: "Pushed"}]' \
+  | port api workflows runs nodes write-logs wfnr_0123456789abcdef --data -
 ```
 
 ### Blueprints
