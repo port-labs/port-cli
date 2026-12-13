@@ -26,6 +26,9 @@ port api entities delete <blueprint> <entity>  # Delete
 ```bash
 port api workflows list [--include-deleted]      # List all
 port api workflows get <id>                      # Get one
+port api workflows create --data <file>|-        # Create one from a JSON definition
+port api workflows update <id> --data <file>|-   # Replace one's definition (a new version)
+port api workflows delete <id> [--force]         # Delete one, after a confirmation
 port api workflows nodes get <id> <node-id>      # Get one node of a workflow
 port api workflows triggers list [--blueprint <id> --entity <id>] [--include-non-executable]  # List self-service triggers
 port api workflows runs list [filters] [--limit <n>]  # List runs, newest first
@@ -60,7 +63,7 @@ port api <resource> <action> [arguments] [flags]
 
 ### Workflows
 
-The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs nodes responders` prints the responders object (`users`, `roles`, `teams`), and `runs nodes logs` the node run's log entries as an array. `runs cancel`, `runs nodes respond`, `runs update`, `runs nodes update` and `runs nodes write-logs` print nothing on stdout and a confirmation on stderr. `runs watch` and `runs trigger --watch` print the completed run on stdout and their progress on stderr.
+The workflow commands print the resource itself (an array for `list`, `triggers list`, `runs list` and `runs logs`, an object for `get`, `nodes get` and `runs get`, the created or updated workflow for `create` and `update`, the created run for `runs trigger`), not the API response envelope, so `port api workflows list | jq '.[].identifier'` works without a `.workflows` prefix. `runs nodes responders` prints the responders object (`users`, `roles`, `teams`), and `runs nodes logs` the node run's log entries as an array. `delete`, `runs cancel`, `runs nodes respond`, `runs update`, `runs nodes update` and `runs nodes write-logs` print nothing on stdout and a confirmation on stderr. `runs watch` and `runs trigger --watch` print the completed run on stdout and their progress on stderr.
 
 #### List all workflows
 ```bash
@@ -97,6 +100,55 @@ port api workflows nodes get <workflow-id> <node-id> [--org <org-name>] [--forma
 ```bash
 port api workflows nodes get my_workflow my_node
 port api workflows nodes get my_workflow my_node --format yaml
+```
+
+#### Create a workflow
+```bash
+port api workflows create --data <file>|- [--org <org-name>] [--format json|yaml]
+```
+
+Creates a workflow from the JSON object in `--data` and prints the created workflow (with its `uid` and `workflowVersionIdentifier`), and a confirmation on stderr. `--data` takes a file path, or `-` for stdin (no `@` prefix, unlike `port api call`), and is sent unchanged: `identifier`, `title`, `icon`, `description`, `category`, `allowAnyoneToViewRuns`, `nodes`, `connections`, and an optional `catalogEntity` with the `team` and `properties` of the workflow's catalog entity. The API checks the workflow: 422 when it doesn't fit, 409 when the identifier is taken. A missing or empty `--data`, or one that isn't a JSON object, is rejected before any request.
+
+The request is retried on a network error or a 429/5xx answer. A retry whose first answer was lost can get a 409 although the workflow was created: check with `port api workflows get <workflow-id>`.
+
+**Example:**
+```bash
+port api workflows create --data my_workflow.json
+jq '.title = "Deploy"' template.json | port api workflows create --data -
+port api workflows create --data my_workflow.json --org production
+```
+
+#### Update a workflow
+```bash
+port api workflows update <workflow-id> --data <file>|- [--org <org-name>] [--format json|yaml]
+```
+
+Replaces the workflow's definition with the JSON object in `--data` and prints the updated workflow, and a confirmation on stderr. Each update saves a new version (a new `workflowVersionIdentifier`); an unchanged definition saves none. `--data` takes a file path or `-`, as for `create`, and is sent unchanged, so the output of `port api workflows get` can be edited and sent back as it is: the API ignores its read-only fields (`uid`, `orgId`, `workflowVersionIdentifier`, `createdAt`, `createdBy`, `updatedAt`, `updatedBy`).
+
+The workflow updated is always the one the argument names. A definition without an `identifier` is sent with the argument as its identifier; one whose `identifier` is anything else (another workflow's, a number, `null`) is rejected before any request. The API answers 404 when the workflow doesn't exist and 422 when the definition doesn't fit. The request is retried on a network error or a 429/5xx answer.
+
+**Example:**
+```bash
+port api workflows get my_workflow > my_workflow.json
+# edit my_workflow.json
+port api workflows update my_workflow --data my_workflow.json
+port api workflows get my_workflow | jq '.title = "Deploy"' | port api workflows update my_workflow --data -
+```
+
+#### Delete a workflow
+```bash
+port api workflows delete <workflow-id> [--force] [--org <org-name>]
+```
+
+Deletes the workflow, permanently, after a confirmation, and prints a confirmation on stderr and nothing on stdout. `--force` (`-f`) or the global `--yes` skips the confirmation; without them the command fails with exit code 1 before any request when stdin isn't a terminal, as in CI, instead of exiting 0 without deleting. Declining the confirmation prints `Operation cancelled` and exits 0.
+
+The request is retried on a network error or a 429/5xx answer. A retry whose first answer was lost can get a 404 although the workflow was deleted: check with `port api workflows get <workflow-id>`.
+
+**Example:**
+```bash
+port api workflows delete my_workflow
+port api workflows delete my_workflow --force   # in CI
+port api workflows delete my_workflow --org production --yes
 ```
 
 #### List self-service workflow triggers
