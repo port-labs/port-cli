@@ -87,6 +87,9 @@ func registerWorkflowsGroup() *cobra.Command {
 
 	workflowsCmd.AddCommand(registerWorkflowList())
 	workflowsCmd.AddCommand(registerWorkflowGet())
+	workflowsCmd.AddCommand(registerWorkflowCreate())
+	workflowsCmd.AddCommand(registerWorkflowUpdate())
+	workflowsCmd.AddCommand(registerWorkflowDelete())
 	workflowsCmd.AddCommand(nodesCmd)
 	workflowsCmd.AddCommand(triggersCmd)
 	workflowsCmd.AddCommand(runsCmd)
@@ -170,6 +173,216 @@ port api workflows get my_workflow --org my-org`,
 
 	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// workflowRetryNote tells in the help of the workflow write commands that their request is retried.
+const workflowRetryNote = `The request is retried on a network error or a 429/5xx answer.`
+
+// readWorkflowDefinition reads the --data JSON object, a workflow definition, from the file at path, or from
+// stdin when path is "-".
+func readWorkflowDefinition(cmd *cobra.Command, path string) (api.Workflow, error) {
+	if path == "" {
+		return nil, fmt.Errorf("invalid value for --data: it must not be empty")
+	}
+	return readJSONFlagFile[map[string]any](cmd, "data", path)
+}
+
+// registerWorkflowCreate registers the workflow create command.
+func registerWorkflowCreate() *cobra.Command {
+	var org, format, dataPath string
+
+	cmd := &cobra.Command{
+		Use:   "create",
+		Short: "Create a workflow from a JSON definition",
+		Long: `Create a workflow from the JSON object --data holds, print the created workflow and a confirmation on stderr.
+
+--data takes the path of a JSON file (no @ prefix), or - to read it from stdin, and must hold a JSON object.
+It is sent unchanged: the workflow's identifier, title, icon, description, category, allowAnyoneToViewRuns, nodes and
+connections, and an optional catalogEntity with the team and properties of the workflow's catalog entity.
+The API checks the workflow and answers 422 when it doesn't fit, and 409 when the identifier is taken.
+` + workflowRetryNote + ` A retry whose first answer was lost can get a 409 although the workflow
+was created: check with "port api workflows get".`,
+		Args: cobra.NoArgs,
+		Example: ` # create a workflow from a file
+port api workflows create --data my_workflow.json
+
+# create a workflow built in a pipe
+jq '.title = "Deploy"' template.json | port api workflows create --data -
+
+# print as YAML
+port api workflows create --data my_workflow.json --format yaml
+
+# create a workflow in another organization
+port api workflows create --data my_workflow.json --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateStringEnum("--format", format, outputFormats); err != nil {
+				return err
+			}
+			definition, err := readWorkflowDefinition(cmd, dataPath)
+			if err != nil {
+				return err
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			result, err := client.CreateWorkflow(cmd.Context(), definition)
+			if err != nil {
+				return fmt.Errorf("failed to create workflow: %w", err)
+			}
+
+			if err := formatOutput(result, format); err != nil {
+				return err
+			}
+			cmd.PrintErrf("✓ Created workflow '%s'\n", result.Identifier())
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&dataPath, "data", "", "Path of a JSON file holding the workflow (an object), or - to read it from stdin")
+	cmd.MarkFlagRequired("data")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// registerWorkflowUpdate registers the workflow update command.
+func registerWorkflowUpdate() *cobra.Command {
+	var org, format, dataPath string
+
+	cmd := &cobra.Command{
+		Use:   "update <workflow-id>",
+		Short: "Replace the definition of a workflow",
+		Long: `Replace the definition of a workflow with the JSON object --data holds, print the updated workflow and a
+confirmation on stderr. Each update saves a new version of the workflow; an unchanged definition saves none.
+
+--data takes the path of a JSON file, or - to read it from stdin, and must hold a JSON object. It is sent
+unchanged, so the output of "port api workflows get" can be edited and sent back as it is: the API ignores its
+read-only fields (uid, orgId, workflowVersionIdentifier, createdAt, createdBy, updatedAt, updatedBy).
+Without an "identifier", the object is sent with the workflow-id argument as its identifier; an "identifier"
+other than the argument is rejected before any request.
+The API checks the workflow and answers 422 when it doesn't fit, and 404 when the workflow doesn't exist.
+` + workflowRetryNote,
+		Args: cobra.ExactArgs(1),
+		Example: ` # edit a workflow: save it, change the file, send it back
+port api workflows get my_workflow > my_workflow.json
+port api workflows update my_workflow --data my_workflow.json
+
+# change a workflow's title in a pipe
+port api workflows get my_workflow | jq '.title = "Deploy"' | port api workflows update my_workflow --data -
+
+# print as YAML
+port api workflows update my_workflow --data my_workflow.json --format yaml
+
+# update a workflow of another organization
+port api workflows update my_workflow --data my_workflow.json --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			workflowID := args[0]
+			if err := validateStringEnum("--format", format, outputFormats); err != nil {
+				return err
+			}
+			definition, err := readWorkflowDefinition(cmd, dataPath)
+			if err != nil {
+				return err
+			}
+			// The API updates the workflow the path names and ignores the body's identifier, so a mismatch would
+			// silently change a different workflow than the file names.
+			if identifier, ok := definition["identifier"]; !ok {
+				definition["identifier"] = workflowID
+			} else if identifier != workflowID {
+				shown, _ := json.Marshal(identifier)
+				return fmt.Errorf("invalid value for --data: its identifier %s doesn't match the workflow %s", shown, workflowID)
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			result, err := client.UpdateWorkflow(cmd.Context(), workflowID, definition)
+			if err != nil {
+				return fmt.Errorf("failed to update workflow: %w", err)
+			}
+
+			if err := formatOutput(result, format); err != nil {
+				return err
+			}
+			cmd.PrintErrf("✓ Updated workflow '%s'\n", workflowID)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&dataPath, "data", "", "Path of a JSON file holding the workflow (an object), or - to read it from stdin")
+	cmd.MarkFlagRequired("data")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
+	cmd.Flags().StringVarP(&format, "format", "f", "json", "Output format: json, yaml")
+
+	return cmd
+}
+
+// registerWorkflowDelete registers the workflow delete command.
+func registerWorkflowDelete() *cobra.Command {
+	var org string
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:   "delete <workflow-id>",
+		Short: "Delete a workflow",
+		Long: `Delete a workflow, permanently, after a confirmation, and print a confirmation on stderr.
+
+--force, or the global --yes, skips the confirmation. Without them the command fails before any request when
+stdin isn't a terminal, as in CI.
+` + workflowRetryNote + ` A retry whose first answer was lost can get a 404 although the workflow
+was deleted: check with "port api workflows get".`,
+		Args: cobra.ExactArgs(1),
+		Example: ` # delete a workflow, after a confirmation
+port api workflows delete my_workflow
+
+# delete a workflow without a confirmation, as in CI
+port api workflows delete my_workflow --force
+
+# delete a workflow of another organization
+port api workflows delete my_workflow --org my-org`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			workflowID := args[0]
+			if !ShouldSkipConfirm(cmd, force) {
+				confirmed, err := confirmPrompt(
+					fmt.Sprintf("Delete workflow %q?", workflowID),
+					"This permanently deletes the workflow.",
+				)
+				if err != nil {
+					return err
+				}
+				if !confirmed {
+					cmd.Println("Operation cancelled")
+					return nil
+				}
+			}
+
+			client, err := newWorkflowClient(cmd, org)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			if err := client.DeleteWorkflow(cmd.Context(), workflowID); err != nil {
+				return fmt.Errorf("failed to delete workflow: %w", err)
+			}
+
+			cmd.PrintErrf("✓ Deleted workflow '%s'\n", workflowID)
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Delete without a confirmation")
+	cmd.Flags().StringVar(&org, "org", "", "Organization name (uses default if not specified)")
 
 	return cmd
 }
@@ -927,6 +1140,7 @@ port api workflows runs update wfr_0123456789abcdef --clear
 port api workflows runs update wfr_0123456789abcdef --summary "Done" --org my-org`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var newSummary *string
+			var summaryFlag string
 			switch {
 			case cmd.Flags().Changed("clear"):
 				if !clearSummary {
@@ -941,17 +1155,13 @@ port api workflows runs update wfr_0123456789abcdef --summary "Done" --org my-or
 					return err
 				}
 				fileSummary := string(data)
-				newSummary = &fileSummary
+				newSummary, summaryFlag = &fileSummary, "--summary-file"
 			default:
-				newSummary = &summary
+				newSummary, summaryFlag = &summary, "--summary"
 			}
 			// The API trims the summary and clears it when nothing is left, so a blank one would silently clear it.
 			if newSummary != nil && strings.TrimSpace(*newSummary) == "" {
-				flagName := "--summary"
-				if cmd.Flags().Changed("summary-file") {
-					flagName = "--summary-file"
-				}
-				return fmt.Errorf("invalid value for %s: the summary must not be empty; use --clear to remove the summary", flagName)
+				return fmt.Errorf("invalid value for %s: the summary must not be empty; use --clear to remove the summary", summaryFlag)
 			}
 
 			client, err := newWorkflowClient(cmd, org)

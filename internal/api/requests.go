@@ -1438,9 +1438,43 @@ func (c *Client) GetWorkflows(ctx context.Context, includeDeleted bool) ([]Workf
 	return result.Workflows, nil
 }
 
+// Identifier returns the workflow's identifier, or "" when it has none.
+func (w Workflow) Identifier() string {
+	return stringField(w, "identifier")
+}
+
 // GetWorkflow retrieves a specific workflow.
 func (c *Client) GetWorkflow(ctx context.Context, workflowID string) (Workflow, error) {
-	resp, err := c.request(ctx, "GET", fmt.Sprintf("/workflows/%s", url.PathEscape(workflowID)), nil, nil)
+	return c.requestWorkflow(ctx, "GET", workflowPath(workflowID), nil)
+}
+
+// CreateWorkflow creates a workflow from its definition and returns the created workflow.
+func (c *Client) CreateWorkflow(ctx context.Context, workflow Workflow) (Workflow, error) {
+	return c.requestWorkflow(ctx, "POST", "/workflows", workflow)
+}
+
+// UpdateWorkflow replaces the definition of a workflow, saving a new version, and returns the updated workflow.
+func (c *Client) UpdateWorkflow(ctx context.Context, workflowID string, workflow Workflow) (Workflow, error) {
+	return c.requestWorkflow(ctx, "PUT", workflowPath(workflowID), workflow)
+}
+
+// DeleteWorkflow deletes a workflow.
+func (c *Client) DeleteWorkflow(ctx context.Context, workflowID string) error {
+	resp, err := c.request(ctx, "DELETE", workflowPath(workflowID), nil, nil)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+// workflowPath returns the API path of a workflow.
+func workflowPath(workflowID string) string {
+	return fmt.Sprintf("/workflows/%s", url.PathEscape(workflowID))
+}
+
+// requestWorkflow sends a request whose answer holds a workflow in its "workflow" field, and returns that workflow.
+func (c *Client) requestWorkflow(ctx context.Context, method, path string, body any) (Workflow, error) {
+	resp, err := c.request(ctx, method, path, body, nil)
 	if err != nil {
 		return nil, err
 	}
