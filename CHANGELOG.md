@@ -25,7 +25,7 @@ All notable changes to this project will be documented in this file.
 - `port api workflows runs list` rejects an empty `--created-by` and an empty value in `--workflow`, `--status`, `--result` or `--source` before sending a request, and reports invalid `--status`, `--result` and `--source` values in that order.
 - `port api workflows runs trigger`'s network error no longer says "after 1 attempts" for a request it sends once.
 - `port api workflows runs watch` and `runs trigger --watch` help and docs now say that with `--json-errors` the error is also printed as a JSON document on stdout, after the run when there is one.
-- `port api workflows runs cancel` (with or without `--force`) and `port api workflows delete` no longer fail with `400 Body cannot be empty when content-type is set to 'application/json'`: the CLI sends `Content-Type: application/json` only on requests that have a body, which also fixes `port api call` without `--data` on a POST or DELETE.
+- `port api workflows runs cancel` (with or without `--force`) and `port api workflows delete` no longer fail with `400 Body cannot be empty when content-type is set to 'application/json'`: the CLI sends `Content-Type: application/json` only on requests that have a body. `port api call` without `--data` now sends no body, where it used to send `null`.
 
 ## 0.5.0
 
