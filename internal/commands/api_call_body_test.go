@@ -204,9 +204,10 @@ func TestAPICall_SendsLiteralBodyAndAtDashReadsStdin(t *testing.T) {
 
 // apiCallRecorder records what a test server received at the endpoint under test.
 type apiCallRecorder struct {
-	hit    bool
-	method string
-	body   []byte
+	hit         bool
+	method      string
+	contentType string
+	body        []byte
 }
 
 func newAPICallRecordingServer(t *testing.T, endpoint string, rec *apiCallRecorder) *httptest.Server {
@@ -223,12 +224,54 @@ func newAPICallRecordingServer(t *testing.T, endpoint string, rec *apiCallRecord
 			}
 			rec.hit = true
 			rec.method = r.Method
+			rec.contentType = r.Header.Get("Content-Type")
 			rec.body = body
 			json.NewEncoder(w).Encode(map[string]any{"ok": true})
 			return
 		}
 		http.NotFound(w, r)
 	}))
+}
+
+func TestAPICall_WithoutDataSendsNoBodyAndNoContentType(t *testing.T) {
+	const endpoint = "/workflows/runs/wfr_x/cancel"
+	for _, method := range []string{http.MethodPost, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			var rec apiCallRecorder
+			server := newAPICallRecordingServer(t, endpoint, &rec)
+			defer server.Close()
+
+			if err := runAPICall(t, server, strings.NewReader(""), endpoint, "--method", method); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !rec.hit {
+				t.Fatalf("expected a request to %s", endpoint)
+			}
+			if rec.method != method {
+				t.Errorf("expected %s, got %q", method, rec.method)
+			}
+			if len(rec.body) != 0 {
+				t.Errorf("expected no request payload, got %q", rec.body)
+			}
+			if rec.contentType != "" {
+				t.Errorf("expected no Content-Type, got %q", rec.contentType)
+			}
+		})
+	}
+}
+
+func TestAPICall_WithDataSendsJSONContentType(t *testing.T) {
+	const endpoint = "/actions/my-action/runs"
+	var rec apiCallRecorder
+	server := newAPICallRecordingServer(t, endpoint, &rec)
+	defer server.Close()
+
+	if err := runAPICall(t, server, strings.NewReader(""), endpoint, "--data", `{"properties":{}}`); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.contentType != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", rec.contentType)
+	}
 }
 
 func TestAPICall_BodyReading(t *testing.T) {
@@ -309,9 +352,8 @@ func TestAPICall_BodyReading(t *testing.T) {
 				t.Errorf("expected %s, got %q", tc.wantMethod, rec.method)
 			}
 			if tc.wantBody == nil {
-				// The client marshals the absent body as JSON null.
-				if got := strings.TrimSpace(string(rec.body)); got != "" && got != "null" {
-					t.Errorf("expected no request payload, got %q", got)
+				if len(rec.body) != 0 {
+					t.Errorf("expected no request payload, got %q", rec.body)
 				}
 				return
 			}
