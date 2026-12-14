@@ -2289,8 +2289,7 @@ port api call /actions/runs --org my-org`,
 				}
 			}
 
-			// Leave body an untyped nil without --data: a nil map in an `any` is not == nil, so the client
-			// would marshal it to `null` and send it with a JSON Content-Type.
+			// Keep body an untyped nil without --data; a nil map in an any is != nil, so the client would send "null" as JSON.
 			var body any
 			if data != "" {
 				var parsedData map[string]any

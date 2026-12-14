@@ -274,6 +274,23 @@ func TestAPICall_WithDataSendsJSONContentType(t *testing.T) {
 	}
 }
 
+func TestAPICall_DataNullSendsJSONNull(t *testing.T) {
+	const endpoint = "/actions/my-action/runs"
+	var rec apiCallRecorder
+	server := newAPICallRecordingServer(t, endpoint, &rec)
+	defer server.Close()
+
+	if err := runAPICall(t, server, strings.NewReader(""), endpoint, "--data", "null"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := strings.TrimSpace(string(rec.body)); got != "null" {
+		t.Errorf("expected body null, got %q", got)
+	}
+	if rec.contentType != "application/json" {
+		t.Errorf("expected Content-Type application/json, got %q", rec.contentType)
+	}
+}
+
 func TestAPICall_BodyReading(t *testing.T) {
 	const endpoint = "/actions/my-action/runs"
 	const blob = "0123456789abcdef"
@@ -302,6 +319,11 @@ func TestAPICall_BodyReading(t *testing.T) {
 			name:       "empty file sends a GET with no payload",
 			data:       func(t *testing.T) string { return "@" + writeFile(t, "") },
 			wantMethod: http.MethodGet,
+		},
+		{
+			name:            "invalid JSON fails before sending a request",
+			data:            func(t *testing.T) string { return "{bad" },
+			wantErrContains: "failed encoding body",
 		},
 		{
 			name:            "@ literal that is not a real path fails and names the path",
