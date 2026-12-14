@@ -2289,16 +2289,16 @@ port api call /actions/runs --org my-org`,
 				}
 			}
 
-			var parsedData map[string]any
-			if data == "" {
-				parsedData = nil
-			} else {
-				err := json.Unmarshal([]byte(data), &parsedData)
-				if err != nil {
+			// Keep body an untyped nil without --data; a nil map in an any is != nil, so the client would send "null" as JSON.
+			var body any
+			if data != "" {
+				var parsedData map[string]any
+				if err := json.Unmarshal([]byte(data), &parsedData); err != nil {
 					return fmt.Errorf("failed encoding body (%w)", err)
 				}
+				body = parsedData
 			}
-			result, err := client.Request(cmd.Context(), api.RequestParams{Method: method, Endpoint: endpoint, Data: parsedData})
+			result, err := client.Request(cmd.Context(), api.RequestParams{Method: method, Endpoint: endpoint, Data: body})
 			if err != nil {
 				return fmt.Errorf("failed to perform request %s to %s (%w)", method, endpoint, err)
 			}

@@ -215,7 +215,9 @@ func (c *Client) requestWithRetries(ctx context.Context, method, path string, da
 			return nil, fmt.Errorf("failed to create request: %w", err)
 		}
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
-		req.Header.Set("Content-Type", "application/json")
+		if jsonData != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		req.Header.Set("User-Agent", useragent.String())
 		if query != nil {
 			q := req.URL.Query()
