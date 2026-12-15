@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/port-labs/port-cli/internal/api"
@@ -413,6 +415,178 @@ func TestExecute_ActionsOnly_ScopesBlueprintsToReferenced(t *testing.T) {
 	}
 	if len(parsed.Blueprints) != 1 || parsed.Blueprints[0]["identifier"] != "service" {
 		t.Fatalf("expected only 'service' blueprint in output, got %v", parsed.Blueprints)
+	}
+}
+
+func teamsAndUsersHandler(teamsStatus int, requested func(path string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service"}}})
+		case "/blueprints/service/entities-count":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 1})
+		case "/blueprints/service/entities":
+			requested(r.URL.Path)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []map[string]interface{}{{"identifier": "svc", "blueprint": "service"}}})
+		case "/teams":
+			requested(r.URL.Path)
+			if teamsStatus != http.StatusOK {
+				http.Error(w, `{"ok":false,"error":"teams unavailable"}`, teamsStatus)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "teams": []map[string]interface{}{{"name": "Backend"}}})
+		case "/users":
+			requested(r.URL.Path)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "a@example.com"}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}
+}
+
+func TestExecute_ExportsTeamsAndUsers(t *testing.T) {
+	server := httptest.NewServer(teamsAndUsersHandler(http.StatusOK, func(string) {}))
+	defer server.Close()
+
+	module := &Module{client: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	for _, include := range [][]string{nil, {"teams", "users"}} {
+		outputPath := filepath.Join(t.TempDir(), "export.json")
+		result, err := module.Execute(context.Background(), Options{
+			OutputPath:       outputPath,
+			Format:           "json",
+			IncludeResources: include,
+		})
+		if err != nil || !result.Success {
+			t.Fatalf("include=%v: export failed: %v %v", include, err, result.Error)
+		}
+		if result.TeamsCount != 1 || result.UsersCount != 1 {
+			t.Errorf("include=%v: expected 1 team and 1 user, got %d teams and %d users", include, result.TeamsCount, result.UsersCount)
+		}
+
+		content, err := os.ReadFile(outputPath)
+		if err != nil {
+			t.Fatalf("read output: %v", err)
+		}
+		var parsed struct {
+			Teams []map[string]interface{} `json:"teams"`
+			Users []map[string]interface{} `json:"users"`
+		}
+		if err := json.Unmarshal(content, &parsed); err != nil {
+			t.Fatalf("output JSON was invalid: %v", err)
+		}
+		if len(parsed.Teams) != 1 || parsed.Teams[0]["name"] != "Backend" {
+			t.Errorf("include=%v: expected team Backend in the archive, got %v", include, parsed.Teams)
+		}
+		if len(parsed.Users) != 1 || parsed.Users[0]["email"] != "a@example.com" {
+			t.Errorf("include=%v: expected user a@example.com in the archive, got %v", include, parsed.Users)
+		}
+	}
+}
+
+func TestExecute_TeamsFetchFailureFailsExport(t *testing.T) {
+	server := httptest.NewServer(teamsAndUsersHandler(http.StatusBadRequest, func(string) {}))
+	defer server.Close()
+
+	module := &Module{client: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	result, err := module.Execute(context.Background(), Options{
+		OutputPath: filepath.Join(t.TempDir(), "export.json"),
+		Format:     "json",
+	})
+	if err == nil && result.Success {
+		t.Fatal("expected export to fail when /teams fails")
+	}
+	msg := fmt.Sprint(err)
+	if result != nil && result.Error != nil {
+		msg += " " + result.Error.Error()
+	}
+	if !strings.Contains(msg, "failed to get teams") {
+		t.Errorf("expected the teams failure to be reported, got %q", msg)
+	}
+}
+
+func TestExecute_SkipEntitiesSkipsTeamsAndUsers(t *testing.T) {
+	var mu sync.Mutex
+	var requested []string
+	server := httptest.NewServer(teamsAndUsersHandler(http.StatusOK, func(path string) {
+		mu.Lock()
+		requested = append(requested, path)
+		mu.Unlock()
+	}))
+	defer server.Close()
+
+	module := &Module{client: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	result, err := module.Execute(context.Background(), Options{
+		OutputPath:   filepath.Join(t.TempDir(), "export.json"),
+		Format:       "json",
+		SkipEntities: true,
+	})
+	if err != nil || !result.Success {
+		t.Fatalf("export failed: %v %v", err, result.Error)
+	}
+	if len(requested) != 0 {
+		t.Errorf("--skip-entities must not fetch entities, teams or users, requested %v", requested)
+	}
+	if result.TeamsCount != 0 || result.UsersCount != 0 {
+		t.Errorf("expected no teams or users with --skip-entities, got %d teams and %d users", result.TeamsCount, result.UsersCount)
+	}
+}
+
+func TestCollect_SkipBlueprintEntitiesStillCollectsTeamsAndUsers(t *testing.T) {
+	var mu sync.Mutex
+	var requested []string
+	server := httptest.NewServer(teamsAndUsersHandler(http.StatusOK, func(path string) {
+		mu.Lock()
+		requested = append(requested, path)
+		mu.Unlock()
+	}))
+	defer server.Close()
+
+	collector := NewCollector(api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL}))
+	data, err := collector.Collect(context.Background(), Options{SkipBlueprintEntities: true})
+	if err != nil {
+		t.Fatalf("Collect error: %v", err)
+	}
+	if len(data.Entities) != 0 {
+		t.Errorf("expected no blueprint entities, got %v", data.Entities)
+	}
+	if len(data.Teams) != 1 || len(data.Users) != 1 {
+		t.Errorf("expected 1 team and 1 user, got %d teams and %d users", len(data.Teams), len(data.Users))
+	}
+	for _, path := range requested {
+		if strings.Contains(path, "/entities") {
+			t.Errorf("blueprint entities must not be fetched, requested %s", path)
+		}
+	}
+}
+
+func TestExecute_SkipBlueprintEntitiesDoesNotStreamEntities(t *testing.T) {
+	var mu sync.Mutex
+	var requested []string
+	server := httptest.NewServer(teamsAndUsersHandler(http.StatusOK, func(path string) {
+		mu.Lock()
+		requested = append(requested, path)
+		mu.Unlock()
+	}))
+	defer server.Close()
+
+	module := &Module{client: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	result, err := module.Execute(context.Background(), Options{
+		OutputPath:            filepath.Join(t.TempDir(), "export.json"),
+		Format:                "json",
+		SkipBlueprintEntities: true,
+	})
+	if err != nil || !result.Success {
+		t.Fatalf("export failed: %v %v", err, result.Error)
+	}
+	for _, path := range requested {
+		if strings.Contains(path, "/entities") {
+			t.Errorf("blueprint entities must not be streamed, requested %s", path)
+		}
+	}
+	if result.EntitiesCount != 0 || result.TeamsCount != 1 || result.UsersCount != 1 {
+		t.Errorf("expected 0 entities, 1 team and 1 user, got %d, %d and %d", result.EntitiesCount, result.TeamsCount, result.UsersCount)
 	}
 }
 

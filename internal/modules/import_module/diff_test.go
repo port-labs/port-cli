@@ -66,6 +66,20 @@ func TestComparePermissions_NewEntry(t *testing.T) {
 	}
 }
 
+func TestCompareTeams_NullDescriptionMatchesEmpty(t *testing.T) {
+	comparer := &DiffComparer{}
+	current := []api.Team{{"name": "Backend", "description": ""}, {"name": "Frontend", "description": ""}}
+	desired := []api.Team{{"name": "Backend", "description": nil}, {"name": "Frontend", "description": "Web"}}
+
+	_, update, skip := comparer.compareTeams(desired, current, nil)
+	if len(skip) != 1 || skip[0]["name"] != "Backend" {
+		t.Errorf("skip = %v; want Backend (null and empty description)", skip)
+	}
+	if len(update) != 1 || update[0]["name"] != "Frontend" {
+		t.Errorf("update = %v; want Frontend", update)
+	}
+}
+
 func TestCompareBlueprints_AllowsRuleCustomSystemBlueprintPatch(t *testing.T) {
 	comparer := &DiffComparer{}
 	source := []api.Blueprint{

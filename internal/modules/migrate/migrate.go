@@ -164,7 +164,8 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Diff validation - compare source data with target organization's current state
 	comparer := import_module.NewDiffComparer(m.targetClient)
 	diffOpts := import_module.Options{
-		SkipEntities:                  opts.SkipEntities || streamEntities,
+		SkipEntities:                  opts.SkipEntities,
+		SkipBlueprintEntities:         streamEntities,
 		SkipSystemBlueprints:          opts.SkipSystemBlueprints,
 		SkipSystemBlueprintProperties: opts.SkipSystemBlueprintProperties,
 		IncludeRuleResults:            opts.IncludeRuleResults,

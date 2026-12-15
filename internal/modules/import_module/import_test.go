@@ -168,6 +168,123 @@ func TestModuleExecute_DryRunStreamsEntities(t *testing.T) {
 	}
 }
 
+func TestModuleExecute_StreamingImportDiffsAndImportsTeamsAndUsers(t *testing.T) {
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	content := `{
+  "blueprints": [{"identifier":"service","title":"Service"}],
+  "entities": [{"identifier":"svc","blueprint":"service","title":"Svc"}],
+  "teams": [{"name":"Backend"},{"name":"Frontend"}],
+  "users": [{"email":"a@example.com"},{"email":"b@example.com"}]
+}`
+	if err := os.WriteFile(inputPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+
+	var mu sync.Mutex
+	var createdTeams, upsertedUsers []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/blueprints" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok":         true,
+				"blueprints": []map[string]interface{}{{"identifier": "service", "title": "Service"}},
+			})
+		case r.URL.Path == "/teams" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "teams": []map[string]interface{}{{"name": "Backend"}}})
+		case r.URL.Path == "/users" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "a@example.com"}}})
+		case r.URL.Path == "/teams" && r.Method == http.MethodPost:
+			var team map[string]interface{}
+			json.NewDecoder(r.Body).Decode(&team)
+			mu.Lock()
+			createdTeams = append(createdTeams, fmt.Sprint(team["name"]))
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		case r.URL.Path == "/blueprints/_user/entities/bulk":
+			var body struct {
+				Entities []map[string]interface{} `json:"entities"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			for _, e := range body.Entities {
+				upsertedUsers = append(upsertedUsers, fmt.Sprint(e["identifier"]))
+			}
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	module := NewModule(nil, &config.OrganizationConfig{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	result, err := module.Execute(context.Background(), Options{InputPath: inputPath})
+	if err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if len(createdTeams) != 1 || createdTeams[0] != "Frontend" {
+		t.Errorf("expected only the new team Frontend to be created, got %v", createdTeams)
+	}
+	if len(upsertedUsers) != 1 || upsertedUsers[0] != "b@example.com" {
+		t.Errorf("expected only the new user b@example.com to be written, got %v", upsertedUsers)
+	}
+	if result.TeamsCreated != 1 || result.UsersCreated != 1 {
+		t.Errorf("expected 1 team and 1 user created, got %d teams and %d users", result.TeamsCreated, result.UsersCreated)
+	}
+}
+
+func TestModuleExecute_SkipBlueprintEntitiesDoesNotStreamEntities(t *testing.T) {
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	content := `{
+  "blueprints": [{"identifier":"service","title":"Service"}],
+  "entities": [{"identifier":"svc","blueprint":"service","title":"Svc"}],
+  "teams": [{"name":"Backend"}]
+}`
+	if err := os.WriteFile(inputPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+
+	var mu sync.Mutex
+	var entityWrites, createdTeams []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/blueprints" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok":         true,
+				"blueprints": []map[string]interface{}{{"identifier": "service", "title": "Service"}},
+			})
+		case r.URL.Path == "/teams" && r.Method == http.MethodPost:
+			mu.Lock()
+			createdTeams = append(createdTeams, r.URL.Path)
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		case r.URL.Path == "/blueprints/service/entities/bulk":
+			mu.Lock()
+			entityWrites = append(entityWrites, r.URL.RawQuery)
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	module := NewModule(nil, &config.OrganizationConfig{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	if _, err := module.Execute(context.Background(), Options{InputPath: inputPath, SkipBlueprintEntities: true}); err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if len(entityWrites) != 0 {
+		t.Errorf("blueprint entities must not be imported with SkipBlueprintEntities, got writes %v", entityWrites)
+	}
+	if len(createdTeams) != 1 {
+		t.Errorf("expected the team to still be imported, got %v", createdTeams)
+	}
+}
+
 func TestModuleExecute_DryRunKeepsCustomSystemBlueprintPatch(t *testing.T) {
 	tempDir := t.TempDir()
 	inputPath := filepath.Join(tempDir, "export.json")
