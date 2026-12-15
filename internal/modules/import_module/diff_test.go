@@ -94,6 +94,37 @@ func TestCompareBlueprints_AllowsRuleCustomSystemBlueprintPatch(t *testing.T) {
 	}
 }
 
+func TestCompareBlueprints_TargetOnlyItemsDoNotCauseUpdate(t *testing.T) {
+	comparer := &DiffComparer{}
+	props := func(names ...string) map[string]interface{} {
+		m := map[string]interface{}{}
+		for _, n := range names {
+			m[n] = map[string]interface{}{"type": "string"}
+		}
+		return m
+	}
+	source := []api.Blueprint{{
+		"identifier": "service",
+		"schema":     map[string]interface{}{"properties": props("name")},
+	}}
+	current := []api.Blueprint{{
+		"identifier": "service",
+		"schema":     map[string]interface{}{"properties": props("name", "target_only")},
+		"relations":  map[string]interface{}{"target_rel": map[string]interface{}{"target": "team"}},
+	}}
+
+	_, update, skip := comparer.compareBlueprints(source, current, nil)
+	if len(update) != 0 || len(skip) != 1 {
+		t.Fatalf("expected target-only items to leave the blueprint skipped, got update=%d skip=%d", len(update), len(skip))
+	}
+
+	source[0]["schema"] = map[string]interface{}{"properties": props("name", "added")}
+	_, update, _ = comparer.compareBlueprints(source, current, nil)
+	if len(update) != 1 {
+		t.Fatalf("expected a new source property to cause an update, got %d", len(update))
+	}
+}
+
 func TestCompareBlueprints_SystemPatchMissingFromCurrentIsUpdatedNotCreated(t *testing.T) {
 	comparer := &DiffComparer{}
 	source := []api.Blueprint{

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1638,6 +1639,153 @@ func TestImportBlueprints_Phase1MergePreservesRelations(t *testing.T) {
 	phase2Rels, ok := phase2Body["relations"].(map[string]interface{})
 	if !ok || len(phase2Rels) == 0 {
 		t.Fatalf("Phase 2a PUT should contain import relations, got %v", phase2Body["relations"])
+	}
+}
+
+func TestImportBlueprints_SystemBlueprintUpdateKeepsTargetOnlyItems(t *testing.T) {
+	var mu sync.Mutex
+	var putBody map[string]interface{}
+
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/blueprints":
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": false, "error": "Conflict"})
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints/_team":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": map[string]interface{}{
+				"identifier": "_team",
+				"schema": map[string]interface{}{
+					"properties": map[string]interface{}{"size": map[string]interface{}{"type": "number"}, "target_only": map[string]interface{}{"type": "string"}},
+					"required":   []interface{}{"target_only"},
+				},
+				"calculationProperties": map[string]interface{}{"target_calc": map[string]interface{}{"calculation": "1"}},
+				"aggregationProperties": map[string]interface{}{"target_agg": map[string]interface{}{"target": "service"}},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "_team"}, {"identifier": "service"}}})
+		case r.Method == http.MethodPut && r.URL.Path == "/blueprints/_team":
+			var body map[string]interface{}
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			putBody = body
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": body})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	blueprints := []api.Blueprint{{
+		"identifier": "_team",
+		"schema": map[string]interface{}{
+			"properties": map[string]interface{}{"size": map[string]interface{}{"type": "string"}},
+		},
+		"calculationProperties": map[string]interface{}{"source_calc": map[string]interface{}{"calculation": "2"}},
+		"aggregationProperties": map[string]interface{}{"target_agg": map[string]interface{}{"target": "group"}},
+	}}
+	if err := NewImporter(client).importBlueprints(context.Background(), blueprints, &Result{}); err != nil {
+		t.Fatalf("importBlueprints returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if putBody == nil {
+		t.Fatal("expected a PUT to /blueprints/_team")
+	}
+	schema, _ := putBody["schema"].(map[string]interface{})
+	props, _ := schema["properties"].(map[string]interface{})
+	if size, _ := props["size"].(map[string]interface{}); size["type"] != "string" || props["target_only"] == nil {
+		t.Errorf("expected imported size and target-only property, got %v", props)
+	}
+	if !reflect.DeepEqual(schema["required"], []interface{}{"target_only"}) {
+		t.Errorf("expected target-only required entry kept, got %v", schema["required"])
+	}
+	calcs, _ := putBody["calculationProperties"].(map[string]interface{})
+	if calcs["target_calc"] == nil || calcs["source_calc"] == nil {
+		t.Errorf("expected target-only and imported calculation properties, got %v", calcs)
+	}
+	aggs, _ := putBody["aggregationProperties"].(map[string]interface{})
+	if agg, _ := aggs["target_agg"].(map[string]interface{}); agg["target"] != "group" {
+		t.Errorf("expected imported aggregation to win on conflict, got %v", aggs)
+	}
+}
+
+func TestMergeBlueprintInto(t *testing.T) {
+	props := func(names ...string) map[string]interface{} {
+		out := make(map[string]interface{}, len(names))
+		for _, name := range names {
+			out[name] = map[string]interface{}{"type": "string"}
+		}
+		return out
+	}
+	tests := []struct {
+		name     string
+		existing api.Blueprint
+		desired  api.Blueprint
+		want     api.Blueprint
+	}{
+		{
+			name:     "keeps target-only relations and lets desired win on conflict",
+			existing: api.Blueprint{"relations": map[string]interface{}{"a": "old", "target_only": "t"}},
+			desired:  api.Blueprint{"relations": map[string]interface{}{"a": "new", "b": "b"}},
+			want:     api.Blueprint{"relations": map[string]interface{}{"a": "new", "b": "b", "target_only": "t"}},
+		},
+		{
+			name:     "replaces fields that are not keyed sections",
+			existing: api.Blueprint{"title": "Old", "ownership": map[string]interface{}{"type": "Direct", "extra": true}},
+			desired:  api.Blueprint{"title": "New", "ownership": map[string]interface{}{"type": "Inherited"}},
+			want:     api.Blueprint{"title": "New", "ownership": map[string]interface{}{"type": "Inherited"}},
+		},
+		{
+			name:     "takes desired when the existing section is not a map",
+			existing: api.Blueprint{"mirrorProperties": nil},
+			desired:  api.Blueprint{"mirrorProperties": map[string]interface{}{"m": "x"}},
+			want:     api.Blueprint{"mirrorProperties": map[string]interface{}{"m": "x"}},
+		},
+		{
+			name: "merges schema properties and keeps required entries only for target-only properties",
+			existing: api.Blueprint{"schema": map[string]interface{}{
+				"properties": props("shared", "target_only"),
+				"required":   []interface{}{"shared", "target_only"},
+			}},
+			desired: api.Blueprint{"schema": map[string]interface{}{
+				"properties": props("shared", "source_only"),
+				"required":   []interface{}{"source_only"},
+			}},
+			want: api.Blueprint{"schema": map[string]interface{}{
+				"properties": props("shared", "source_only", "target_only"),
+				"required":   []interface{}{"source_only", "target_only"},
+			}},
+		},
+		{
+			name:     "keeps existing sections when desired sends null",
+			existing: api.Blueprint{"relations": map[string]interface{}{"t": "t"}, "schema": map[string]interface{}{"properties": props("p")}},
+			desired:  api.Blueprint{"relations": nil, "schema": nil},
+			want:     api.Blueprint{"relations": map[string]interface{}{"t": "t"}, "schema": map[string]interface{}{"properties": props("p")}},
+		},
+		{
+			name:     "does not repeat required entries desired already lists",
+			existing: api.Blueprint{"schema": map[string]interface{}{"required": []interface{}{"a"}}},
+			desired:  api.Blueprint{"schema": map[string]interface{}{"required": []interface{}{"a"}}},
+			want:     api.Blueprint{"schema": map[string]interface{}{"required": []interface{}{"a"}}},
+		},
+		{
+			name:     "keeps existing schema properties when desired sends none",
+			existing: api.Blueprint{"schema": map[string]interface{}{"properties": props("target_only")}},
+			desired:  api.Blueprint{"schema": map[string]interface{}{}},
+			want:     api.Blueprint{"schema": map[string]interface{}{"properties": props("target_only")}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			MergeBlueprintInto(tt.existing, tt.desired)
+			if !reflect.DeepEqual(tt.existing, tt.want) {
+				t.Errorf("expected %v, got %v", tt.want, tt.existing)
+			}
+		})
 	}
 }
 
