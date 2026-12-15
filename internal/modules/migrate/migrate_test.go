@@ -938,6 +938,42 @@ func TestExecute_StreamingEntitiesDryRunAppliesEntityFilter(t *testing.T) {
 	}
 }
 
+func TestExecute_StreamingEntitiesDryRunDiffsTeamsAndUsersAgainstTarget(t *testing.T) {
+	orgHandler := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []interface{}{}})
+		case "/teams":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "teams": []map[string]interface{}{{"name": "Backend"}}})
+		case "/users":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "a@example.com"}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}
+	sourceServer := httptest.NewServer(http.HandlerFunc(orgHandler))
+	defer sourceServer.Close()
+	targetServer := httptest.NewServer(http.HandlerFunc(orgHandler))
+	defer targetServer.Close()
+
+	m := &Module{
+		sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: sourceServer.URL}),
+		targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: targetServer.URL}),
+	}
+	result, err := m.Execute(context.Background(), Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if result.TeamsCreated != 0 || result.UsersCreated != 0 {
+		t.Errorf("teams and users already in the target must not be planned as creates, got %d teams and %d users", result.TeamsCreated, result.UsersCreated)
+	}
+	if result.TeamsSkipped != 1 || result.UsersSkipped != 1 {
+		t.Errorf("expected 1 team and 1 user skipped as unchanged, got %d teams and %d users", result.TeamsSkipped, result.UsersSkipped)
+	}
+}
+
 func TestExecute_DryRunCarriesCustomSystemBlueprintPatch(t *testing.T) {
 	sourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

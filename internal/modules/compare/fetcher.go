@@ -110,20 +110,7 @@ func (f *Fetcher) fetchFromOrg(ctx context.Context, opts FetchOptions) (*OrgData
 	})
 	defer client.Close()
 
-	// Use export collector to fetch all data
-	collector := export.NewCollector(client)
-	includesEntities := false
-	for _, r := range opts.IncludeResources {
-		if r == "entities" {
-			includesEntities = true
-			break
-		}
-	}
-	data, err := collector.Collect(ctx, export.Options{
-		SkipEntities:       !includesEntities,
-		IncludeRuleResults: true,
-		IncludeResources:   opts.IncludeResources,
-	})
+	data, err := collectOrgData(ctx, client, opts.IncludeResources)
 	if err != nil {
 		return nil, fmt.Errorf("failed to collect data from org %s: %w", opts.OrgName, err)
 	}
@@ -132,4 +119,22 @@ func (f *Fetcher) fetchFromOrg(ctx context.Context, opts FetchOptions) (*OrgData
 		Name: opts.OrgName,
 		Data: data,
 	}, nil
+}
+
+// collectOrgData fetches org data with the export collector. Blueprint entities
+// are only fetched when "entities" is explicitly included.
+func collectOrgData(ctx context.Context, client *api.Client, includeResources []string) (*export.Data, error) {
+	includesEntities := false
+	for _, r := range includeResources {
+		if r == "entities" {
+			includesEntities = true
+			break
+		}
+	}
+	// SkipBlueprintEntities (not SkipEntities) so teams and users are still compared.
+	return export.NewCollector(client).Collect(ctx, export.Options{
+		SkipBlueprintEntities: !includesEntities,
+		IncludeRuleResults:    true,
+		IncludeResources:      includeResources,
+	})
 }

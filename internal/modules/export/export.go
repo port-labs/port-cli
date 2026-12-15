@@ -61,7 +61,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// the rest of the export, so it is streamed directly to the archive below.
 	collector := NewCollector(m.client)
 	metadataOpts := opts
-	metadataOpts.SkipEntities = true
+	metadataOpts.SkipBlueprintEntities = true
 	data, err := collector.Collect(ctx, metadataOpts)
 	if err != nil {
 		return &Result{
@@ -176,7 +176,7 @@ func (m *Module) writeStreamingExport(ctx context.Context, data *Data, opts Opti
 }
 
 func shouldStreamEntities(opts Options) bool {
-	return !opts.SkipEntities && shouldCollect("entities", opts.IncludeResources)
+	return !opts.skipsBlueprintEntities() && shouldCollect("entities", opts.IncludeResources)
 }
 
 func (m *Module) writeEntities(ctx context.Context, writer ArchiveWriter, opts Options, data *Data) (int, []string, error) {

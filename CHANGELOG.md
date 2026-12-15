@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- `port export` exports teams and users again; since entity streaming was introduced, the exported teams and users were always empty. `--skip-entities` still leaves them out.
+- `port import` imports teams and users again when entities are imported (the default); they were silently skipped. A team whose description is null in the export and empty in the target is no longer updated on every run.
+- `port migrate` compares teams and users with the target again, so existing ones are no longer reported as creates.
+- `port compare` compares teams and users between organizations again.
+
 ## 0.6.0
 
 ### Added

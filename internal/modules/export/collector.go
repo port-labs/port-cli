@@ -14,10 +14,13 @@ import (
 
 // Options represents export options.
 type Options struct {
-	OutputPath                    string
-	Blueprints                    []string
-	Format                        string
-	SkipEntities                  bool
+	OutputPath   string
+	Blueprints   []string
+	Format       string
+	SkipEntities bool
+	// SkipBlueprintEntities skips per-blueprint entity collection (e.g. when entities are
+	// streamed separately); unlike SkipEntities, teams and users are still collected.
+	SkipBlueprintEntities         bool
 	SkipSystemBlueprints          bool // skip _* blueprint schemas and their entities
 	SkipSystemBlueprintProperties bool
 	IncludeRuleResults            bool // include the _rule_result system blueprint and its entities (excluded by default)
@@ -31,7 +34,7 @@ type Options struct {
 	// callers that want the narrowed set call FilterBlueprintsToReferenced
 	// after combining this signal with any other source of "referenced" (e.g.
 	// export.go's separate entity-streaming pass, which never runs inside
-	// Collect when SkipEntities is forced true).
+	// Collect when SkipBlueprintEntities is set).
 	AutoScopeBlueprints bool
 
 	// Per-resource ID filters (client-side, applied after bulk fetch)
@@ -42,6 +45,12 @@ type Options struct {
 	Integrations []string
 	Teams        []string
 	Users        []string
+}
+
+// skipsBlueprintEntities reports whether per-blueprint entities are left out, either
+// because all entities are skipped or because they are handled separately.
+func (o Options) skipsBlueprintEntities() bool {
+	return o.SkipEntities || o.SkipBlueprintEntities
 }
 
 // Validate validates export options.
@@ -259,7 +268,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 			continue
 		}
 
-		skipEntitiesForBP := opts.SkipEntities || (opts.SkipSystemBlueprints && strings.HasPrefix(bpID, "_"))
+		skipEntitiesForBP := opts.skipsBlueprintEntities() || (opts.SkipSystemBlueprints && strings.HasPrefix(bpID, "_"))
 		if !skipEntitiesForBP && shouldCollect("entities", opts.IncludeResources) {
 			if err := sem.Acquire(ctx, 1); err != nil {
 				return nil, err
