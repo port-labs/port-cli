@@ -2,10 +2,13 @@ package import_module
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/port-labs/port-cli/internal/api"
@@ -215,5 +218,221 @@ func TestImportBlueprintEntities_ReturnsDesiredIteratorError(t *testing.T) {
 	)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected desired iterator error, got %v", err)
+	}
+}
+
+func TestImportEntitiesFromStream_UserEntitiesNeverSendStatus(t *testing.T) {
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	content := `{
+  "entities": [
+    {"identifier":"alice@example.com","blueprint":"_user","properties":{"status":"Active","port_role":"Member"},"relations":{"okta":"o-1"}}
+  ]
+}`
+	if err := os.WriteFile(inputPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write export: %v", err)
+	}
+
+	var queries []string
+	var mu sync.Mutex
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{
+				{"identifier": "_user", "relations": map[string]interface{}{"okta": map[string]interface{}{"target": "oktaUser"}}},
+			}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/entities-count"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 0})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/entities"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/entities/bulk"):
+			var body struct {
+				Entities []map[string]interface{} `json:"entities"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			for _, e := range body.Entities {
+				if props, _ := e["properties"].(map[string]interface{}); props != nil {
+					if _, ok := props["status"]; ok {
+						t.Errorf("_user status must never be sent, got %v", props)
+					}
+				}
+			}
+			upsert := r.URL.Query().Get("upsert")
+			mu.Lock()
+			queries = append(queries, r.URL.RawQuery)
+			mu.Unlock()
+			if upsert != "true" {
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": []map[string]interface{}{
+					{"identifier": "alice@example.com", "statusCode": 409, "message": "exists"},
+				}})
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": []interface{}{}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	importer := NewImporter(client)
+	if err := importer.ImportEntitiesFromStream(context.Background(), inputPath, Options{}, &Result{}, false); err != nil {
+		t.Fatalf("ImportEntitiesFromStream error: %v", err)
+	}
+
+	sawUpsert := false
+	for _, q := range queries {
+		if strings.Contains(q, "upsert=true") {
+			sawUpsert = true
+			if !strings.Contains(q, "merge=true") {
+				t.Errorf("_user upserts must merge so existing status is kept, got %q", q)
+			}
+		}
+	}
+	if !sawUpsert {
+		t.Fatalf("expected conflict/relation upserts, got %v", queries)
+	}
+}
+
+func TestImportEntities_UserEntitiesNeverSendStatus(t *testing.T) {
+	var queries []string
+	var mu sync.Mutex
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{
+				{"identifier": "_user", "relations": map[string]interface{}{"okta": map[string]interface{}{"target": "oktaUser"}}},
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk":
+			var body struct {
+				Entities []map[string]interface{} `json:"entities"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			for _, e := range body.Entities {
+				props, _ := e["properties"].(map[string]interface{})
+				if status, sent := props["status"]; sent {
+					t.Errorf("_user status must never be sent, got %v", status)
+				}
+			}
+			mu.Lock()
+			queries = append(queries, r.URL.RawQuery)
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": []interface{}{}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	entities := []api.Entity{{
+		"identifier": "alice@example.com", "blueprint": "_user",
+		"properties": map[string]interface{}{"status": "Active", "port_role": "Member"},
+		"relations":  map[string]interface{}{"okta": "o-1"},
+	}}
+	if err := NewImporter(client).ImportEntities(context.Background(), entities, false, &Result{}); err != nil {
+		t.Fatalf("ImportEntities error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(queries) != 2 {
+		t.Fatalf("expected a create and a relations upsert, got %v", queries)
+	}
+	if !strings.Contains(queries[1], "upsert=true") || !strings.Contains(queries[1], "merge=true") {
+		t.Errorf("_user relation upserts must merge so existing status is kept, got %q", queries[1])
+	}
+}
+
+func TestImportEntitiesFromStream_ExistingUserEntities(t *testing.T) {
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	content := `{
+  "entities": [
+    {"identifier":"alice@example.com","blueprint":"_user","properties":{"status":"Active","port_role":"Member"}}
+  ]
+}`
+	if err := os.WriteFile(inputPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write export: %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		targetRole string
+		wantWrites bool
+	}{
+		{"status-only difference is skipped", "Member", false},
+		{"property change is upserted without status", "Admin", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var queries []string
+			_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if authHandler(w, r) {
+					return
+				}
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "_user"}}})
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/entities-count"):
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 1})
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/entities"):
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []map[string]interface{}{{
+						"identifier": "alice@example.com", "blueprint": "_user",
+						"properties": map[string]interface{}{"status": "Staged", "port_role": tt.targetRole},
+					}}})
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/entities/bulk"):
+					var body struct {
+						Entities []map[string]interface{} `json:"entities"`
+					}
+					json.NewDecoder(r.Body).Decode(&body)
+					for _, e := range body.Entities {
+						props, _ := e["properties"].(map[string]interface{})
+						if status, sent := props["status"]; sent {
+							t.Errorf("_user status must never be sent, got %v", status)
+						}
+					}
+					mu.Lock()
+					queries = append(queries, r.URL.RawQuery)
+					mu.Unlock()
+					if r.URL.Query().Get("upsert") != "true" {
+						json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": []map[string]interface{}{
+							{"identifier": "alice@example.com", "statusCode": 409, "message": "exists"},
+						}})
+						return
+					}
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": []interface{}{}})
+				default:
+					http.NotFound(w, r)
+				}
+			})
+
+			importer := NewImporter(client)
+			if err := importer.ImportEntitiesFromStream(context.Background(), inputPath, Options{}, &Result{}, false); err != nil {
+				t.Fatalf("ImportEntitiesFromStream error: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if !tt.wantWrites {
+				if len(queries) != 0 {
+					t.Errorf("expected no writes for an unchanged user, got %v", queries)
+				}
+				return
+			}
+			sawUpsert := false
+			for _, q := range queries {
+				if strings.Contains(q, "upsert=true") {
+					sawUpsert = true
+					if !strings.Contains(q, "merge=true") {
+						t.Errorf("_user upserts must merge so existing status is kept, got %q", q)
+					}
+				}
+			}
+			if !sawUpsert {
+				t.Errorf("expected the changed user to be upserted, got %v", queries)
+			}
+		})
 	}
 }

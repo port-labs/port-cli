@@ -89,7 +89,7 @@ type Options struct {
 	IncludeResources              []string
 	ExcludeBlueprints             []string // deep: exclude blueprint schema + all its resources
 	ExcludeBlueprintSchema        []string // shallow: exclude only the blueprint schema, keep resources
-	UsersAsDisabled               bool     // import non-admin users as DISABLED after staging
+	UsersAsDisabled               bool     // import non-admin users as Disabled instead of Staged
 	ErrorHandling                 import_module.ErrorHandlingOptions
 
 	// AutoScopeBlueprints, when true, narrows the blueprint schemas returned by
@@ -1513,7 +1513,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 
 	// Import users via _user blueprint entity API.
 	// New users are staged (or disabled for non-admins when usersAsDisabled is true).
-	// Existing users are updated with source data as-is.
+	// Existing users are updated with source data but keep their status in the target.
 	usersToCreate := make(map[string]bool)
 	usersToUpdate := make(map[string]bool)
 	for _, u := range diffResult.UsersToCreate {
@@ -1574,7 +1574,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 		result.UsersCreated += len(entities) - len(bulkErrs)
 		mu.Unlock()
 
-		// Re-POST with upsert=true for conflicts, source data as-is
+		// Re-POST conflicts with upsert=true, without status
 		var conflictEntities []api.Entity
 		for _, be := range bulkErrs {
 			if int(be.StatusCode) == 409 {
@@ -1606,7 +1606,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 		}
 	}
 
-	// Update existing users via POST upsert with source data as-is (no status override)
+	// Update existing users via POST upsert, without status
 	for start := 0; start < len(toUpdate); start += import_module.UserBatchSize {
 		end := start + import_module.UserBatchSize
 		if end > len(toUpdate) {

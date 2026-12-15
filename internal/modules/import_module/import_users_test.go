@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -18,12 +19,12 @@ func TestUserStatusForCreate(t *testing.T) {
 		usersAsDisabled bool
 		want            string
 	}{
-		{"disabled=false admin", api.User{"type": "ADMIN"}, false, "STAGED"},
-		{"disabled=false member", api.User{"type": "MEMBER"}, false, "STAGED"},
-		{"disabled=false no type", api.User{}, false, "STAGED"},
-		{"disabled=true admin", api.User{"type": "ADMIN"}, true, "STAGED"},
-		{"disabled=true member", api.User{"type": "MEMBER"}, true, "DISABLED"},
-		{"disabled=true no type", api.User{}, true, "DISABLED"},
+		{"disabled=false admin", api.User{"type": "ADMIN"}, false, "Staged"},
+		{"disabled=false member", api.User{"type": "MEMBER"}, false, "Staged"},
+		{"disabled=false no type", api.User{}, false, "Staged"},
+		{"disabled=true admin", api.User{"type": "ADMIN"}, true, "Staged"},
+		{"disabled=true member", api.User{"type": "MEMBER"}, true, "Disabled"},
+		{"disabled=true no type", api.User{}, true, "Disabled"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,7 +39,7 @@ func TestUserStatusForCreate(t *testing.T) {
 func TestUserToEntity(t *testing.T) {
 	t.Run("identifier is email", func(t *testing.T) {
 		u := api.User{"email": "alice@example.com", "firstName": "Alice", "lastName": "Smith"}
-		e := UserToEntity(u, "STAGED")
+		e := UserToEntity(u, "Staged")
 		if e["identifier"] != "alice@example.com" {
 			t.Errorf("identifier = %v; want alice@example.com", e["identifier"])
 		}
@@ -62,19 +63,19 @@ func TestUserToEntity(t *testing.T) {
 
 	t.Run("statusOverride sets status in properties", func(t *testing.T) {
 		u := api.User{"email": "a@b.com"}
-		e := UserToEntity(u, "STAGED")
+		e := UserToEntity(u, "Staged")
 		props, _ := e["properties"].(map[string]interface{})
-		if props["status"] != "STAGED" {
-			t.Errorf("properties.status = %v; want STAGED", props["status"])
+		if props["status"] != "Staged" {
+			t.Errorf("properties.status = %v; want Staged", props["status"])
 		}
 	})
 
-	t.Run("empty statusOverride keeps source status", func(t *testing.T) {
+	t.Run("empty statusOverride omits status so the target status is kept", func(t *testing.T) {
 		u := api.User{"email": "a@b.com", "status": "ACTIVE"}
 		e := UserToEntity(u, "")
 		props, _ := e["properties"].(map[string]interface{})
-		if props["status"] != "ACTIVE" {
-			t.Errorf("properties.status = %v; want ACTIVE", props["status"])
+		if _, ok := props["status"]; ok {
+			t.Errorf("properties.status = %v; want it omitted", props["status"])
 		}
 	})
 
@@ -101,11 +102,77 @@ func TestUserToEntity(t *testing.T) {
 	})
 }
 
+// serveUsers answers GET /users with the given emails and reports whether it handled r.
+func serveUsers(w http.ResponseWriter, r *http.Request, emails ...string) bool {
+	if r.Method != http.MethodGet || r.URL.Path != "/users" {
+		return false
+	}
+	users := make([]map[string]interface{}, 0, len(emails))
+	for _, email := range emails {
+		users = append(users, map[string]interface{}{"email": email})
+	}
+	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": users})
+	return true
+}
+
+func TestImportUsers_ExistingUsersNeverSentInCreateRequest(t *testing.T) {
+	var mu sync.Mutex
+	var creates, updates []map[string]interface{}
+
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) || serveUsers(w, r, "alice@example.com") {
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
+			var body struct {
+				Entities []map[string]interface{} `json:"entities"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			if r.URL.Query().Get("upsert") == "true" && r.URL.Query().Get("merge") == "true" {
+				updates = append(updates, body.Entities...)
+			} else {
+				creates = append(creates, body.Entities...)
+			}
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"errors": []interface{}{}})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	users := []api.User{
+		{"email": "alice@example.com", "type": "MEMBER", "status": "ACTIVE"},
+		{"email": "bob@example.com", "type": "MEMBER", "status": "ACTIVE"},
+	}
+	importer := NewImporter(client)
+	result := &Result{}
+	importer.importUsers(context.Background(), users, result, true)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(creates) != 1 || creates[0]["identifier"] != "bob@example.com" {
+		t.Fatalf("expected only the new user in the create request, got %v", creates)
+	}
+	if props, _ := creates[0]["properties"].(map[string]interface{}); props["status"] != "Disabled" {
+		t.Errorf("expected the new user to be created as Disabled, got %v", props["status"])
+	}
+	if len(updates) != 1 || updates[0]["identifier"] != "alice@example.com" {
+		t.Fatalf("expected the existing user in a merge update, got %v", updates)
+	}
+	if props, _ := updates[0]["properties"].(map[string]interface{}); props["status"] != nil {
+		t.Errorf("existing user must not have status sent, got %v", props["status"])
+	}
+	if result.UsersCreated != 1 || result.UsersUpdated != 1 {
+		t.Errorf("created=%d updated=%d; want 1 and 1", result.UsersCreated, result.UsersUpdated)
+	}
+}
+
 func TestImportUsers_ConflictTriggersUpsert(t *testing.T) {
 	var callCount int32
 
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) {
+		if authHandler(w, r) || serveUsers(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -123,9 +190,19 @@ func TestImportUsers_ConflictTriggersUpsert(t *testing.T) {
 					},
 				})
 			} else {
-				// Second call: upsert=true — update alice
-				if upsert != "true" {
-					t.Errorf("second call: expected upsert=true, got %q", upsert)
+				// Second call: upsert=true — update alice without touching her status
+				if upsert != "true" || r.URL.Query().Get("merge") != "true" {
+					t.Errorf("second call: expected upsert=true&merge=true, got %q", r.URL.RawQuery)
+				}
+				var body struct {
+					Entities []map[string]interface{} `json:"entities"`
+				}
+				json.NewDecoder(r.Body).Decode(&body)
+				for _, e := range body.Entities {
+					props, _ := e["properties"].(map[string]interface{})
+					if status, sent := props["status"]; sent {
+						t.Errorf("existing user %v must not have status sent, got %v", e["identifier"], status)
+					}
 				}
 				json.NewEncoder(w).Encode(map[string]interface{}{"errors": []interface{}{}})
 			}
@@ -135,7 +212,7 @@ func TestImportUsers_ConflictTriggersUpsert(t *testing.T) {
 	})
 
 	users := []api.User{
-		{"email": "alice@example.com", "type": "MEMBER"},
+		{"email": "alice@example.com", "type": "MEMBER", "status": "ACTIVE"},
 		{"email": "bob@example.com", "type": "ADMIN"},
 	}
 
@@ -156,7 +233,7 @@ func TestImportUsers_ConflictTriggersUpsert(t *testing.T) {
 
 func TestImportUsers_TransportError(t *testing.T) {
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) {
+		if authHandler(w, r) || serveUsers(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -189,7 +266,7 @@ func TestImportUsers_SkipsEmptyEmail(t *testing.T) {
 	var callCount int32
 
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) {
+		if authHandler(w, r) || serveUsers(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -229,7 +306,7 @@ func TestImportUsers_BatchBoundary(t *testing.T) {
 	var callCount int32
 
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) {
+		if authHandler(w, r) || serveUsers(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {

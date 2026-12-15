@@ -841,12 +841,16 @@ type BulkEntityError struct {
 }
 
 // CreateUserEntitiesBulk creates up to 20 _user blueprint entities in one call.
-// Set upsert=true to overwrite existing entities; false returns 409 errors for conflicts.
+// Set upsert=true to merge into existing entities; false returns 409 errors for conflicts.
 func (c *Client) CreateUserEntitiesBulk(ctx context.Context, entities []Entity, upsert bool) ([]BulkEntityError, error) {
 	payload := map[string]interface{}{
 		"entities": entities,
 	}
 	path := fmt.Sprintf("/blueprints/_user/entities/bulk?upsert=%t", upsert)
+	if upsert {
+		// Merging keeps the target's value for properties that are not sent, notably status.
+		path += "&merge=true"
+	}
 	resp, err := c.request(ctx, "POST", path, payload, nil)
 	if err != nil {
 		return nil, err

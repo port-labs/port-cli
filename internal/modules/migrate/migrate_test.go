@@ -1949,6 +1949,7 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 	type capturedReq struct {
 		entities []map[string]interface{}
 		upsert   string
+		merge    string
 	}
 	var mu sync.Mutex
 	var requests []capturedReq
@@ -1964,7 +1965,7 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 				}
 				json.NewDecoder(r.Body).Decode(&payload)
 				mu.Lock()
-				requests = append(requests, capturedReq{entities: payload.Entities, upsert: r.URL.Query().Get("upsert")})
+				requests = append(requests, capturedReq{entities: payload.Entities, upsert: r.URL.Query().Get("upsert"), merge: r.URL.Query().Get("merge")})
 				mu.Unlock()
 				json.NewEncoder(w).Encode(map[string]interface{}{"errors": []interface{}{}})
 				return
@@ -1982,7 +1983,7 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 	}
 
 	alice := api.User{"email": "alice@example.com", "type": "MEMBER"}
-	bob := api.User{"email": "bob@example.com", "type": "ADMIN"}
+	bob := api.User{"email": "bob@example.com", "type": "ADMIN", "status": "ACTIVE"}
 
 	data := &export.Data{
 		Blueprints:           []api.Blueprint{},
@@ -2019,8 +2020,23 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 	if requests[0].upsert != "false" {
 		t.Errorf("create call: expected upsert=false, got %q", requests[0].upsert)
 	}
-	if requests[1].upsert != "true" {
-		t.Errorf("update call: expected upsert=true, got %q", requests[1].upsert)
+	if requests[1].upsert != "true" || requests[1].merge != "true" {
+		t.Errorf("update call: expected upsert=true&merge=true, got upsert=%q merge=%q", requests[1].upsert, requests[1].merge)
+	}
+	userStatus := func(e map[string]interface{}) (interface{}, bool) {
+		props, _ := e["properties"].(map[string]interface{})
+		status, sent := props["status"]
+		return status, sent
+	}
+	for _, e := range requests[0].entities {
+		if status, _ := userStatus(e); status != "Staged" {
+			t.Errorf("new user %v: expected status Staged, got %v", e["identifier"], status)
+		}
+	}
+	for _, e := range requests[1].entities {
+		if status, sent := userStatus(e); sent {
+			t.Errorf("existing user %v must not have status sent, got %v", e["identifier"], status)
+		}
 	}
 }
 
@@ -2090,11 +2106,11 @@ func TestImportToTarget_UsersAsDisabled(t *testing.T) {
 		statusByEmail[email] = status
 	}
 
-	if statusByEmail["alice@example.com"] != "DISABLED" {
-		t.Errorf("alice (MEMBER) usersAsDisabled=true: status = %q; want DISABLED", statusByEmail["alice@example.com"])
+	if statusByEmail["alice@example.com"] != "Disabled" {
+		t.Errorf("alice (MEMBER) usersAsDisabled=true: status = %q; want Disabled", statusByEmail["alice@example.com"])
 	}
-	if statusByEmail["carol@example.com"] != "STAGED" {
-		t.Errorf("carol (ADMIN) usersAsDisabled=true: status = %q; want STAGED", statusByEmail["carol@example.com"])
+	if statusByEmail["carol@example.com"] != "Staged" {
+		t.Errorf("carol (ADMIN) usersAsDisabled=true: status = %q; want Staged", statusByEmail["carol@example.com"])
 	}
 }
 

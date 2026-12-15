@@ -253,3 +253,65 @@ func TestCompare_ActionPermissions(t *testing.T) {
 
 // Compile-time check: Context import used to avoid unused import error.
 var _ = context.Background
+
+func TestCompareUsers_IgnoresStatus(t *testing.T) {
+	comparer := &DiffComparer{}
+	current := []api.User{
+		{"email": "alice@example.com", "firstName": "Alice", "status": "INVITED", "orgMembers": []interface{}{map[string]interface{}{"status": "INVITED"}}},
+		{"email": "bob@example.com", "firstName": "Bob", "status": "STAGED"},
+	}
+	desired := []api.User{
+		{"email": "alice@example.com", "firstName": "Alice", "status": "ACTIVE", "orgMembers": []interface{}{map[string]interface{}{"status": "ACTIVE"}}},
+		{"email": "bob@example.com", "firstName": "Robert", "status": "ACTIVE"},
+		{"email": "carol@example.com", "status": "ACTIVE"},
+	}
+
+	create, update, skip := comparer.compareUsers(desired, current, nil)
+	emails := func(users []api.User) []string {
+		out := make([]string, 0, len(users))
+		for _, u := range users {
+			out = append(out, u["email"].(string))
+		}
+		return out
+	}
+	if got := emails(create); len(got) != 1 || got[0] != "carol@example.com" {
+		t.Errorf("create = %v; want [carol@example.com]", got)
+	}
+	if got := emails(update); len(got) != 1 || got[0] != "bob@example.com" {
+		t.Errorf("update = %v; want [bob@example.com]", got)
+	}
+	if got := emails(skip); len(got) != 1 || got[0] != "alice@example.com" {
+		t.Errorf("skip = %v; want [alice@example.com] (status-only difference)", got)
+	}
+}
+
+func TestCompareUsers_OrgMembersChangeOtherThanStatusIsUpdate(t *testing.T) {
+	comparer := &DiffComparer{}
+	member := func(status, role string) []interface{} {
+		return []interface{}{map[string]interface{}{"orgId": "org1", "status": status, "role": role}}
+	}
+	current := []api.User{{"email": "alice@example.com", "orgMembers": member("INVITED", "Member")}}
+	desired := []api.User{{"email": "alice@example.com", "orgMembers": member("ACTIVE", "Admin")}}
+
+	_, update, skip := comparer.compareUsers(desired, current, nil)
+	if len(update) != 1 || len(skip) != 0 {
+		t.Fatalf("expected an orgMembers role change to be an update, got update=%d skip=%d", len(update), len(skip))
+	}
+}
+
+func TestCompareEntities_IgnoresUserStatus(t *testing.T) {
+	comparer := &DiffComparer{}
+	user := func(id, status, role string) api.Entity {
+		return api.Entity{"identifier": id, "blueprint": "_user", "properties": map[string]interface{}{"status": status, "port_role": role}}
+	}
+	current := []api.Entity{user("alice@example.com", "Staged", "Member"), user("bob@example.com", "Staged", "Member")}
+	desired := []api.Entity{user("alice@example.com", "Active", "Member"), user("bob@example.com", "Active", "Admin")}
+
+	_, update, skip := comparer.compareEntities(desired, current, nil)
+	if len(skip) != 1 || skip[0]["identifier"] != "alice@example.com" {
+		t.Errorf("skip = %v; want alice@example.com (status-only difference)", skip)
+	}
+	if len(update) != 1 || update[0]["identifier"] != "bob@example.com" {
+		t.Errorf("update = %v; want bob@example.com", update)
+	}
+}
