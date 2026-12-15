@@ -1,9 +1,12 @@
 package commands
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/port-labs/port-cli/internal/modules/import_module"
 	"github.com/spf13/cobra"
 )
 
@@ -152,5 +155,26 @@ func TestImportMaxErrorsFlagParsed(t *testing.T) {
 	}
 	if maxErrors != hideAllErrors {
 		t.Errorf("expected --max-errors to parse as -1, got %d", maxErrors)
+	}
+}
+
+func TestImportResultJSON_IncludesWarnings(t *testing.T) {
+	result := &import_module.Result{Success: true, Warnings: []import_module.ValidationWarning{{Type: "protected_resource", Message: "Page $AuditLog layout is managed by Port"}}}
+	encoded, err := json.Marshal(importResultJSON(result, false))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded struct {
+		Warnings []map[string]interface{} `json:"warnings"`
+	}
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	want := []map[string]interface{}{{"type": "protected_resource", "message": "Page $AuditLog layout is managed by Port"}}
+	if !reflect.DeepEqual(decoded.Warnings, want) {
+		t.Errorf("expected warnings %v in JSON output, got %s", want, encoded)
+	}
+	if _, ok := importResultJSON(&import_module.Result{Success: true}, false)["warnings"]; ok {
+		t.Error("expected no warnings key when there are no warnings")
 	}
 }

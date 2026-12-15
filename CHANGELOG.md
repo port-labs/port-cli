@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- `port import` and `port migrate` migrate widget customizations on Port-generated pages (entity pages, `$home`, `$user`, ...) instead of skipping them, including entity pages of blueprints created by the same import. Only the page's widgets are sent, so the target's own title, icon and sidebar placement are kept. A protected page that does not exist in the target is skipped with a warning. When retrying a failed page create, import now also records the error instead of dropping it. Pages whose layout Port manages (e.g. `$AuditLog`) are reported as warnings, also when Port rejects them only after a retry.
+- `port import --output-format json` includes `warnings` (each with `type`, `message` and optional `details`).
+
 ## 0.6.0
 
 ### Added
