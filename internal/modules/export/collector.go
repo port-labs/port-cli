@@ -193,6 +193,35 @@ func SelectActionsForResources(allActions []api.Action, includeActions, includeA
 	return selected
 }
 
+// Empty blueprint IDs are ignored because org-wide automations have no blueprint.
+func ExcludeActionsOfBlueprints(actions []api.Action, blueprintIDs []string) ([]api.Action, map[string]bool) {
+	excludedIDs := make(map[string]bool)
+	exclude := make(map[string]bool, len(blueprintIDs))
+	for _, id := range blueprintIDs {
+		if id != "" {
+			exclude[id] = true
+		}
+	}
+	if len(exclude) == 0 {
+		return actions, excludedIDs
+	}
+	kept := make([]api.Action, 0, len(actions))
+	for _, action := range actions {
+		bpID := api.ActionBlueprintID(action)
+		if bpID == "" {
+			bpID, _ = action["blueprint"].(string)
+		}
+		if exclude[bpID] {
+			if id, _ := action["identifier"].(string); id != "" {
+				excludedIDs[id] = true
+			}
+			continue
+		}
+		kept = append(kept, action)
+	}
+	return kept, excludedIDs
+}
+
 // FilterBlueprintsToReferenced narrows blueprints to only those whose
 // identifier is present in referenced. Used by AutoScopeBlueprints callers
 // once they've finished gathering every signal of "this blueprint is
@@ -398,6 +427,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 				shouldCollect("automations", opts.IncludeResources),
 				opts.Actions,
 			)
+			selectedActions, _ = ExcludeActionsOfBlueprints(selectedActions, opts.ExcludeBlueprints)
 			mu.Lock()
 			data.Actions = append(data.Actions, selectedActions...)
 			if opts.AutoScopeBlueprints {

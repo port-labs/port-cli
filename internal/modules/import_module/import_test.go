@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -32,8 +33,11 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 			{"identifier": "sc1", "blueprintIdentifier": "_rule_result"},
 		},
 		Actions: []api.Action{
-			{"identifier": "a1", "blueprint": "_rule_result"},
-			{"identifier": "a2", "blueprint": "service"},
+			{"identifier": "a1", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "_rule_result"}},
+			{"identifier": "a2", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "service"}},
+			{"identifier": "a3", "blueprint": "_rule_result"},
+			{"identifier": "a4", "trigger": map[string]interface{}{"type": "automation"}},
+			{"identifier": "a5", "trigger": map[string]interface{}{"type": "automation", "event": map[string]interface{}{"type": "ENTITY_CREATED", "blueprintIdentifier": "_rule_result"}}},
 		},
 		BlueprintPermissions: map[string]api.Permissions{
 			"_rule_result": {"read": []string{"everyone"}},
@@ -42,6 +46,9 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 		ActionPermissions: map[string]api.Permissions{
 			"a1": {"execute": []string{"everyone"}},
 			"a2": {"execute": []string{"everyone"}},
+			"a3": {"execute": []string{"everyone"}},
+			"a4": {"execute": []string{"everyone"}},
+			"a5": {"execute": []string{"everyone"}},
 		},
 	}
 
@@ -56,8 +63,16 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 	if len(data.Scorecards) != 0 {
 		t.Errorf("expected 0 scorecards, got %d", len(data.Scorecards))
 	}
-	if len(data.Actions) != 1 {
-		t.Errorf("expected 1 action (only non-excluded blueprint action kept), got %d", len(data.Actions))
+	var keptActions []string
+	for _, a := range data.Actions {
+		id, ok := a["identifier"].(string)
+		if !ok {
+			t.Fatalf("action without a string identifier: %v", a)
+		}
+		keptActions = append(keptActions, id)
+	}
+	if !reflect.DeepEqual(keptActions, []string{"a2", "a4"}) {
+		t.Errorf("expected actions [a2 a4] (excluded blueprint actions removed), got %v", keptActions)
 	}
 	if _, ok := data.BlueprintPermissions["_rule_result"]; ok {
 		t.Error("expected BlueprintPermissions entry for excluded blueprint '_rule_result' to be removed")
@@ -70,6 +85,34 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 	}
 	if _, ok := data.ActionPermissions["a2"]; !ok {
 		t.Error("expected ActionPermissions entry for non-excluded action 'a2' to be present")
+	}
+	if _, ok := data.ActionPermissions["a3"]; ok {
+		t.Error("expected ActionPermissions entry for legacy excluded action 'a3' to be removed")
+	}
+	if _, ok := data.ActionPermissions["a4"]; !ok {
+		t.Error("expected ActionPermissions entry for org-wide automation 'a4' to be present")
+	}
+	if _, ok := data.ActionPermissions["a5"]; ok {
+		t.Error("expected ActionPermissions entry for excluded automation 'a5' to be removed")
+	}
+}
+
+func TestApplyDataExclusion_EmptyBlueprintIDKeepsOrgWideActions(t *testing.T) {
+	data := &export.Data{
+		Actions: []api.Action{
+			{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "service"}},
+			{"identifier": "org-wide", "trigger": map[string]interface{}{"type": "automation"}},
+		},
+		ActionPermissions: map[string]api.Permissions{"org-wide": {"execute": []string{"everyone"}}},
+	}
+
+	applyDataExclusion(data, []string{"service", ""}, nil, false, false)
+
+	if len(data.Actions) != 1 || data.Actions[0]["identifier"] != "org-wide" {
+		t.Errorf("expected only the org-wide automation to be kept, got %v", data.Actions)
+	}
+	if _, ok := data.ActionPermissions["org-wide"]; !ok {
+		t.Error("expected the org-wide automation's permissions to be kept")
 	}
 }
 

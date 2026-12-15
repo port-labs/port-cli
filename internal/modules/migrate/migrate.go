@@ -533,6 +533,7 @@ func (m *Module) exportFromSource(ctx context.Context, opts Options) (*export.Da
 				shouldCollect("automations", opts.IncludeResources),
 				opts.Actions,
 			)
+			selectedActions, _ = export.ExcludeActionsOfBlueprints(selectedActions, opts.ExcludeBlueprints)
 			mu.Lock()
 			data.Actions = append(data.Actions, selectedActions...)
 			if scopeBlueprintsToReferenced {

@@ -237,14 +237,7 @@ Use --include to selectively migrate specific resource types.`,
 			autoScopeBlueprints := needBlueprints && !blueprintsExplicitlyRequested
 
 			// Parse exclude-blueprints flag
-			var excludeBlueprintList []string
-			if excludeBlueprints != "" {
-				for _, id := range strings.Split(excludeBlueprints, ",") {
-					if trimmed := strings.TrimSpace(id); trimmed != "" {
-						excludeBlueprintList = append(excludeBlueprintList, trimmed)
-					}
-				}
-			}
+			excludeBlueprintList := splitCommaList(excludeBlueprints)
 
 			// Parse exclude-blueprint-schema flag
 			var excludeBlueprintSchemaList []string
