@@ -7,6 +7,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - `port import` and `port migrate` keep properties, relations, and mirror, calculation, and aggregation properties that exist only in the target when updating an existing blueprint. Previously these updates replaced each of those sections with the source's, deleting target-only items (including on `_user` and `_team`). Blueprints the CLI updates with PATCH (`_rule_result`) skip the merge. `--dry-run` compares the merged result, so a blueprint with target-only items no longer shows as an update.
+- `port import` and `port migrate` create users as `Staged` (or `Disabled` with `--users-as-disabled`); Port rejected the uppercase statuses the CLI sent.
+- `port import` and `port migrate` no longer change the status of users that already exist in the target, and `_user` entities are imported without their status, so imports never activate or invite users. Users that differ only by status (including the per-org status in `orgMembers`) are skipped. Previously an existing user was updated with their source status, which can send an invitation email. Import checks which users already exist first, because Port applies the status of a create request even to an existing user.
 
 ## 0.6.0
 

@@ -287,6 +287,10 @@ func (d *DiffComparer) compareEntities(importEnts, currentEnts []api.Entity, inc
 
 		key := fmt.Sprintf("%s:%s", blueprintID, entityID)
 		currentEnt, exists := currentMap[key]
+		if blueprintID == "_user" {
+			ent = withoutUserStatus(ent)
+			currentEnt = withoutUserStatus(currentEnt)
+		}
 		if !exists {
 			create = append(create, ent)
 		} else if !resourcesEqual(ent, currentEnt, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
@@ -422,7 +426,7 @@ func (d *DiffComparer) compareUsers(importUsers, currentUsers []api.User, includ
 		currentUser, exists := currentMap[email]
 		if !exists {
 			create = append(create, user)
-		} else if !resourcesEqual(user, currentUser, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
+		} else if !resourcesEqual(withoutOrgMemberStatus(user), withoutOrgMemberStatus(currentUser), []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id", "status"}) {
 			update = append(update, user)
 		} else {
 			skip = append(skip, user)
@@ -430,6 +434,36 @@ func (d *DiffComparer) compareUsers(importUsers, currentUsers []api.User, includ
 	}
 
 	return create, update, skip
+}
+
+// withoutOrgMemberStatus returns user with the status removed from each orgMembers item,
+// so a status-only difference is ignored but other orgMembers changes still count.
+func withoutOrgMemberStatus(user api.User) api.User {
+	members, ok := user["orgMembers"].([]interface{})
+	if !ok {
+		return user
+	}
+	cleaned := make([]interface{}, 0, len(members))
+	for _, m := range members {
+		member, ok := m.(map[string]interface{})
+		if !ok {
+			cleaned = append(cleaned, m)
+			continue
+		}
+		c := make(map[string]interface{}, len(member))
+		for k, v := range member {
+			if k != "status" {
+				c[k] = v
+			}
+		}
+		cleaned = append(cleaned, c)
+	}
+	out := make(api.User, len(user))
+	for k, v := range user {
+		out[k] = v
+	}
+	out["orgMembers"] = cleaned
+	return out
 }
 
 // pagesEqual compares two pages for equality.
