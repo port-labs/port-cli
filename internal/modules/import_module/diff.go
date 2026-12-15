@@ -100,6 +100,7 @@ func (d *DiffComparer) exportCurrentState(ctx context.Context, opts Options) (*e
 	exportOpts := export.Options{
 		Blueprints:             nil, // Export all
 		SkipEntities:           opts.SkipEntities,
+		SkipBlueprintEntities:  opts.SkipBlueprintEntities,
 		IncludeRuleResults:     opts.IncludeRuleResults,
 		IncludeResources:       opts.IncludeResources,
 		ExcludeBlueprints:      opts.ExcludeBlueprints,
@@ -379,7 +380,7 @@ func (d *DiffComparer) compareTeams(importTeams, currentTeams []api.Team, includ
 		currentTeam, exists := currentMap[name]
 		if !exists {
 			create = append(create, team)
-		} else if !resourcesEqual(team, currentTeam, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
+		} else if !resourcesEqual(withEmptyDescription(team), withEmptyDescription(currentTeam), []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
 			update = append(update, team)
 		} else {
 			skip = append(skip, team)
@@ -387,6 +388,20 @@ func (d *DiffComparer) compareTeams(importTeams, currentTeams []api.Team, includ
 	}
 
 	return create, update, skip
+}
+
+// withEmptyDescription returns the team with a missing or null description set to "",
+// because Port stores a team imported with a null description as "".
+func withEmptyDescription(team api.Team) api.Team {
+	if team["description"] != nil {
+		return team
+	}
+	normalized := make(api.Team, len(team)+1)
+	for k, v := range team {
+		normalized[k] = v
+	}
+	normalized["description"] = ""
+	return normalized
 }
 
 // compareUsers compares import users with current users.

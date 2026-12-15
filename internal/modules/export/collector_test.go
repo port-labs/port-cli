@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -207,6 +211,88 @@ func TestCollector_ActionPermissionsNotCollectedWhenExcluded(t *testing.T) {
 	}
 	if actionPermsHit {
 		t.Error("action permissions endpoint should not be called when action-permissions not in IncludeResources")
+	}
+}
+
+var actionsOfBlueprintsFixture = []api.Action{
+	{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "service"}},
+	{"identifier": "on-create", "trigger": map[string]interface{}{"type": "automation", "event": map[string]interface{}{"type": "ENTITY_CREATED", "blueprintIdentifier": "service"}}},
+	{"identifier": "legacy", "blueprint": "service"},
+	{"identifier": "domain-action", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "domain"}},
+	{"identifier": "org-wide", "trigger": map[string]interface{}{"type": "automation"}},
+}
+
+func actionIDs(actions []api.Action) []string {
+	ids := make([]string, 0, len(actions))
+	for _, action := range actions {
+		id, _ := action["identifier"].(string)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func TestExcludeActionsOfBlueprints(t *testing.T) {
+	tests := []struct {
+		name         string
+		blueprintIDs []string
+		wantKept     []string
+		wantExcluded map[string]bool
+	}{
+		{"excludes self-service actions, automations and legacy actions", []string{"service"}, []string{"domain-action", "org-wide"}, map[string]bool{"deploy": true, "on-create": true, "legacy": true}},
+		{"ignores empty blueprint IDs", []string{"service", ""}, []string{"domain-action", "org-wide"}, map[string]bool{"deploy": true, "on-create": true, "legacy": true}},
+		{"keeps everything without blueprint IDs", []string{""}, actionIDs(actionsOfBlueprintsFixture), map[string]bool{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kept, excluded := ExcludeActionsOfBlueprints(actionsOfBlueprintsFixture, tt.blueprintIDs)
+			if got := actionIDs(kept); !reflect.DeepEqual(got, tt.wantKept) {
+				t.Errorf("expected kept %v, got %v", tt.wantKept, got)
+			}
+			if !reflect.DeepEqual(excluded, tt.wantExcluded) {
+				t.Errorf("expected excluded %v, got %v", tt.wantExcluded, excluded)
+			}
+		})
+	}
+}
+
+func TestCollector_ExcludeBlueprintsExcludesTheirActionsAndPermissions(t *testing.T) {
+	var mu sync.Mutex
+	var permissionRequests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service"}, {"identifier": "domain"}}})
+		case r.URL.Path == "/actions":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "actions": actionsOfBlueprintsFixture})
+		case strings.HasSuffix(r.URL.Path, "/permissions") && strings.HasPrefix(r.URL.Path, "/actions/"):
+			mu.Lock()
+			permissionRequests = append(permissionRequests, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/actions/"), "/permissions"))
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "permissions": map[string]interface{}{"execute": map[string]interface{}{}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	collector := NewCollector(api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL}))
+	data, err := collector.Collect(context.Background(), Options{SkipEntities: true, ExcludeBlueprints: []string{"service"}})
+	if err != nil {
+		t.Fatalf("Collect error: %v", err)
+	}
+	if got := actionIDs(data.Actions); !reflect.DeepEqual(got, []string{"domain-action", "org-wide"}) {
+		t.Errorf("expected only actions not bound to service, got %v", got)
+	}
+	sort.Strings(permissionRequests)
+	if !reflect.DeepEqual(permissionRequests, []string{"domain-action", "org-wide"}) {
+		t.Errorf("expected permissions fetched only for kept actions, got %v", permissionRequests)
+	}
+	for id := range data.ActionPermissions {
+		if id == "deploy" || id == "on-create" || id == "legacy" {
+			t.Errorf("expected no permissions for excluded action %s", id)
+		}
 	}
 }
 
