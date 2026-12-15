@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- `port import` and `port migrate` keep properties, relations, and mirror, calculation, and aggregation properties that exist only in the target when updating an existing blueprint. Previously these updates replaced each of those sections with the source's, deleting target-only items (including on `_user` and `_team`). Blueprints the CLI updates with PATCH (`_rule_result`) skip the merge. `--dry-run` compares the merged result, so a blueprint with target-only items no longer shows as an update.
+
 ## 0.6.0
 
 ### Added

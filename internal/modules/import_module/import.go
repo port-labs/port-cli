@@ -959,9 +959,7 @@ func (i *Importer) createOrUpdateBlueprint(ctx context.Context, bp api.Blueprint
 			if fetchErr != nil {
 				return false, false, fetchErr
 			}
-			for k, v := range sendBP {
-				existing[k] = v
-			}
+			MergeBlueprintInto(existing, sendBP)
 			existing = api.Blueprint(cleanSystemFields(map[string]interface{}(existing),
 				[]string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}))
 			updateErr = updater.Update(ctx, id, existing, BlueprintUpdatePUT)
@@ -973,6 +971,96 @@ func (i *Importer) createOrUpdateBlueprint(ctx context.Context, bp api.Blueprint
 	}
 
 	return false, false, err
+}
+
+// keyedBlueprintSections are the blueprint sections merged item by item on update, so
+// items that exist only in the target survive.
+var keyedBlueprintSections = map[string]bool{
+	"relations":             true,
+	"calculationProperties": true,
+	"mirrorProperties":      true,
+	"aggregationProperties": true,
+}
+
+// MergeBlueprintInto mutates existing in place (top-level keys only) to the result of an update.
+// It applies desired onto existing. Keyed sections and schema
+// properties are merged item by item, and a null section keeps the existing one;
+// every other field is taken from desired.
+func MergeBlueprintInto(existing, desired api.Blueprint) {
+	for k, v := range desired {
+		switch {
+		case k == "schema":
+			existing[k] = mergeSchema(existing[k], v)
+		case keyedBlueprintSections[k]:
+			existing[k] = mergeKeyed(existing[k], v)
+		default:
+			existing[k] = v
+		}
+	}
+}
+
+func mergeKeyed(current, desired interface{}) interface{} {
+	if desired == nil {
+		return current
+	}
+	cur, curOK := current.(map[string]interface{})
+	des, desOK := desired.(map[string]interface{})
+	if !curOK || !desOK {
+		return desired
+	}
+	merged := make(map[string]interface{}, len(cur)+len(des))
+	for k, v := range cur {
+		merged[k] = v
+	}
+	for k, v := range des {
+		merged[k] = v
+	}
+	return merged
+}
+
+// mergeSchema merges schema properties item by item. Required entries come from
+// desired, plus the target's required entries for properties desired does not define.
+func mergeSchema(current, desired interface{}) interface{} {
+	if desired == nil {
+		return current
+	}
+	cur, curOK := current.(map[string]interface{})
+	des, desOK := desired.(map[string]interface{})
+	if !curOK || !desOK {
+		return desired
+	}
+	merged := make(map[string]interface{}, len(des))
+	for k, v := range des {
+		merged[k] = v
+	}
+	desProps, _ := des["properties"].(map[string]interface{})
+	if curProps, ok := cur["properties"]; ok {
+		if desProps == nil {
+			merged["properties"] = curProps
+		} else {
+			merged["properties"] = mergeKeyed(curProps, desProps)
+		}
+	}
+	curReq, _ := cur["required"].([]interface{})
+	desReq, _ := des["required"].([]interface{})
+	required := append([]interface{}{}, desReq...)
+	listed := make(map[string]bool, len(desReq))
+	for _, r := range desReq {
+		if name, ok := r.(string); ok {
+			listed[name] = true
+		}
+	}
+	for _, r := range curReq {
+		if name, ok := r.(string); ok && !listed[name] {
+			if _, defined := desProps[name]; !defined {
+				required = append(required, r)
+			}
+		}
+	}
+	if len(required) > 0 {
+		merged["required"] = required
+	}
+	return merged
 }
 
 // updateBlueprintFieldsDirect updates a blueprint by merging in specific fields.

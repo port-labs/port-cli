@@ -943,9 +943,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 						mu.Unlock()
 						return nil
 					}
-					for k, v := range apiBp {
-						existing[k] = v
-					}
+					import_module.MergeBlueprintInto(existing, apiBp)
 					err = updater.Update(ctx, identifier, stripBlueprintSystemFields(existing), blueprintUpdateMode(identifier))
 				}
 				if err != nil {
@@ -1007,9 +1005,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 							mu.Unlock()
 							return nil
 						}
-						for k, v := range apiBp {
-							existing[k] = v
-						}
+						import_module.MergeBlueprintInto(existing, apiBp)
 						err = updater.Update(ctx, bpID, stripBlueprintSystemFields(existing), blueprintUpdateMode(bpID))
 					}
 					if err != nil {
@@ -1092,9 +1088,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 					mu.Unlock()
 					return nil
 				}
-				for k, v := range fieldsCopy {
-					existing[k] = v
-				}
+				import_module.MergeBlueprintInto(existing, fieldsCopy)
 				cleaned := stripBlueprintSystemFields(existing)
 				updateErr := updater.Update(gCtx, bpID, cleaned, blueprintUpdateMode(bpID))
 				if updateErr != nil {
@@ -1161,9 +1155,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 						mu.Unlock()
 						return nil
 					}
-					for k, v := range fieldsCopy {
-						existing[k] = v
-					}
+					import_module.MergeBlueprintInto(existing, fieldsCopy)
 					updateErr := updater.Update(gCtx, bpID, stripBlueprintSystemFields(existing), blueprintUpdateMode(bpID))
 					if updateErr != nil {
 						mu.Lock()
@@ -1201,7 +1193,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 						mu.Unlock()
 						return nil
 					}
-					existing["aggregationProperties"] = aggProps
+					import_module.MergeBlueprintInto(existing, api.Blueprint{"aggregationProperties": aggProps})
 					updateErr := updater.Update(gCtx, bpID, stripBlueprintSystemFields(existing), blueprintUpdateMode(bpID))
 					if updateErr != nil {
 						mu.Lock()

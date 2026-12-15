@@ -198,6 +198,17 @@ var portManagedBlueprints = map[string]bool{
 	"_rule": true, // Managed through scorecards, not directly editable
 }
 
+// blueprintMergeIsNoop reports whether applying desired onto current (as the update path
+// does, keeping target-only items) would leave the blueprint unchanged.
+func blueprintMergeIsNoop(desired, current api.Blueprint) bool {
+	merged := make(api.Blueprint, len(current))
+	for k, v := range current {
+		merged[k] = v
+	}
+	MergeBlueprintInto(merged, desired)
+	return resourcesEqual(merged, current, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"})
+}
+
 // compareBlueprints compares import blueprints with current blueprints.
 func (d *DiffComparer) compareBlueprints(importBPs, currentBPs []api.Blueprint, includeResources []string) (create, update, skip []api.Blueprint) {
 	if !shouldImport("blueprints", includeResources) {
@@ -241,7 +252,7 @@ func (d *DiffComparer) compareBlueprints(importBPs, currentBPs []api.Blueprint, 
 			update = append(update, bp)
 		} else if isSystemPatch {
 			skip = append(skip, bp)
-		} else if !resourcesEqual(bp, currentBP, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
+		} else if !blueprintMergeIsNoop(bp, currentBP) {
 			update = append(update, bp)
 		} else {
 			skip = append(skip, bp)
