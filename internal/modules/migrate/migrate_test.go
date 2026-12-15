@@ -128,6 +128,50 @@ func TestExportFromSource_SkipSystemBlueprints_ExcludesSchemaAndEntities(t *test
 	}
 }
 
+func TestExportFromSource_ExcludeBlueprintsExcludesTheirActionsAndPermissions(t *testing.T) {
+	var mu sync.Mutex
+	var permissionRequests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service"}, {"identifier": "domain"}}})
+		case r.URL.Path == "/actions":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "actions": []map[string]interface{}{
+				{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "service"}},
+				{"identifier": "on-create", "trigger": map[string]interface{}{"type": "automation", "event": map[string]interface{}{"type": "ENTITY_CREATED", "blueprintIdentifier": "service"}}},
+				{"identifier": "domain-action", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "domain"}},
+			}})
+		case strings.HasPrefix(r.URL.Path, "/actions/") && strings.HasSuffix(r.URL.Path, "/permissions"):
+			mu.Lock()
+			permissionRequests = append(permissionRequests, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/actions/"), "/permissions"))
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "permissions": map[string]interface{}{"execute": map[string]interface{}{}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	m := &Module{sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	data, _, _, err := m.exportFromSource(context.Background(), Options{SkipEntities: true, ExcludeBlueprints: []string{"service"}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var kept []string
+	for _, action := range data.Actions {
+		id, _ := action["identifier"].(string)
+		kept = append(kept, id)
+	}
+	if strings.Join(kept, ",") != "domain-action" {
+		t.Errorf("expected only domain-action to be migrated, got %v", kept)
+	}
+	if strings.Join(permissionRequests, ",") != "domain-action" {
+		t.Errorf("expected permissions fetched only for domain-action, got %v", permissionRequests)
+	}
+}
+
 func TestExportFromSource_ReturnsEntityBlueprintsWithoutFetchingEntities(t *testing.T) {
 	getEntitiesHit := false
 	searchCalls := 0

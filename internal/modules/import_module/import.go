@@ -2956,27 +2956,9 @@ func applyDataExclusion(data *export.Data, excludeDeep, excludeSchema []string, 
 	}
 	data.Scorecards = filteredScorecards
 
-	// Track action IDs for deep-excluded blueprints so we can clean up ActionPermissions
-	excludedActionIDs := make(map[string]bool)
-	for _, a := range data.Actions {
-		bpID, _ := a["blueprint"].(string)
-		if deepSet[bpID] {
-			if actionID, _ := a["identifier"].(string); actionID != "" {
-				excludedActionIDs[actionID] = true
-			}
-		}
-	}
-
 	// Filter actions — only deep exclusion removes them
-	filteredActions := data.Actions[:0:0]
-	for _, a := range data.Actions {
-		bpID, _ := a["blueprint"].(string)
-		if deepSet[bpID] {
-			continue
-		}
-		filteredActions = append(filteredActions, a)
-	}
-	data.Actions = filteredActions
+	var excludedActionIDs map[string]bool
+	data.Actions, excludedActionIDs = export.ExcludeActionsOfBlueprints(data.Actions, excludeDeep)
 
 	// Clean up blueprint permissions for deep exclusions
 	for id := range deepSet {

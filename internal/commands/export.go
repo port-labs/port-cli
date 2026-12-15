@@ -103,13 +103,7 @@ Use --include to selectively export specific resource types.`,
 			}
 
 			// Parse exclude-blueprints (deep)
-			var excludeBlueprintList []string
-			if excludeBlueprints != "" {
-				excludeBlueprintList = strings.Split(excludeBlueprints, ",")
-				for i := range excludeBlueprintList {
-					excludeBlueprintList[i] = strings.TrimSpace(excludeBlueprintList[i])
-				}
-			}
+			excludeBlueprintList := splitCommaList(excludeBlueprints)
 
 			// Parse exclude-blueprint-schema (schema-only)
 			var excludeBlueprintSchemaList []string
