@@ -52,7 +52,7 @@ type Options struct {
 	IncludeResources              []string
 	ExcludeBlueprints             []string // deep: exclude blueprint schema + all its resources
 	ExcludeBlueprintSchema        []string // shallow: exclude only the blueprint schema, keep resources
-	UsersAsDisabled               bool     // import non-admin users as DISABLED after staging
+	UsersAsDisabled               bool     // import non-admin users as Disabled instead of Staged
 	Verbose                       bool
 	ShowPagesPipeline             bool
 	ProgressCallback              ProgressCallback
@@ -959,9 +959,7 @@ func (i *Importer) createOrUpdateBlueprint(ctx context.Context, bp api.Blueprint
 			if fetchErr != nil {
 				return false, false, fetchErr
 			}
-			for k, v := range sendBP {
-				existing[k] = v
-			}
+			MergeBlueprintInto(existing, sendBP)
 			existing = api.Blueprint(cleanSystemFields(map[string]interface{}(existing),
 				[]string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}))
 			updateErr = updater.Update(ctx, id, existing, BlueprintUpdatePUT)
@@ -973,6 +971,96 @@ func (i *Importer) createOrUpdateBlueprint(ctx context.Context, bp api.Blueprint
 	}
 
 	return false, false, err
+}
+
+// keyedBlueprintSections are the blueprint sections merged item by item on update, so
+// items that exist only in the target survive.
+var keyedBlueprintSections = map[string]bool{
+	"relations":             true,
+	"calculationProperties": true,
+	"mirrorProperties":      true,
+	"aggregationProperties": true,
+}
+
+// MergeBlueprintInto mutates existing in place (top-level keys only) to the result of an update.
+// It applies desired onto existing. Keyed sections and schema
+// properties are merged item by item, and a null section keeps the existing one;
+// every other field is taken from desired.
+func MergeBlueprintInto(existing, desired api.Blueprint) {
+	for k, v := range desired {
+		switch {
+		case k == "schema":
+			existing[k] = mergeSchema(existing[k], v)
+		case keyedBlueprintSections[k]:
+			existing[k] = mergeKeyed(existing[k], v)
+		default:
+			existing[k] = v
+		}
+	}
+}
+
+func mergeKeyed(current, desired interface{}) interface{} {
+	if desired == nil {
+		return current
+	}
+	cur, curOK := current.(map[string]interface{})
+	des, desOK := desired.(map[string]interface{})
+	if !curOK || !desOK {
+		return desired
+	}
+	merged := make(map[string]interface{}, len(cur)+len(des))
+	for k, v := range cur {
+		merged[k] = v
+	}
+	for k, v := range des {
+		merged[k] = v
+	}
+	return merged
+}
+
+// mergeSchema merges schema properties item by item. Required entries come from
+// desired, plus the target's required entries for properties desired does not define.
+func mergeSchema(current, desired interface{}) interface{} {
+	if desired == nil {
+		return current
+	}
+	cur, curOK := current.(map[string]interface{})
+	des, desOK := desired.(map[string]interface{})
+	if !curOK || !desOK {
+		return desired
+	}
+	merged := make(map[string]interface{}, len(des))
+	for k, v := range des {
+		merged[k] = v
+	}
+	desProps, _ := des["properties"].(map[string]interface{})
+	if curProps, ok := cur["properties"]; ok {
+		if desProps == nil {
+			merged["properties"] = curProps
+		} else {
+			merged["properties"] = mergeKeyed(curProps, desProps)
+		}
+	}
+	curReq, _ := cur["required"].([]interface{})
+	desReq, _ := des["required"].([]interface{})
+	required := append([]interface{}{}, desReq...)
+	listed := make(map[string]bool, len(desReq))
+	for _, r := range desReq {
+		if name, ok := r.(string); ok {
+			listed[name] = true
+		}
+	}
+	for _, r := range curReq {
+		if name, ok := r.(string); ok && !listed[name] {
+			if _, defined := desProps[name]; !defined {
+				required = append(required, r)
+			}
+		}
+	}
+	if len(required) > 0 {
+		merged["required"] = required
+	}
+	return merged
 }
 
 // updateBlueprintFieldsDirect updates a blueprint by merging in specific fields.
@@ -1141,6 +1229,9 @@ func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, in
 			inheritedOwnershipSkipped++
 			continue
 		}
+		if blueprintID == "_user" {
+			entity = withoutUserStatus(entity)
+		}
 		filteredEntities = append(filteredEntities, entity)
 	}
 
@@ -1213,6 +1304,13 @@ func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, in
 	return nil
 }
 
+func (i *Importer) postEntityBulk(ctx context.Context, blueprintID string, entities []api.Entity, upsert bool) ([]api.BulkEntityError, error) {
+	if blueprintID == "_user" {
+		return i.client.CreateUserEntitiesBulk(ctx, entities, upsert)
+	}
+	return i.client.BulkUpsertEntities(ctx, blueprintID, entities, upsert)
+}
+
 // processBulkChunk sends one batch of entities for a single blueprint to the bulk endpoint.
 // When upsert=false, 409 conflicts are collected and retried with upsert=true.
 // result may be nil to skip created/updated counting (used in Phase 2 to avoid double-counting).
@@ -1229,7 +1327,7 @@ func (i *Importer) processBulkChunk(
 	processedCount *int,
 	progressMu *sync.Mutex,
 ) {
-	bulkErrs, err := i.client.BulkUpsertEntities(ctx, blueprintID, chunk, upsert)
+	bulkErrs, err := i.postEntityBulk(ctx, blueprintID, chunk, upsert)
 	if err != nil {
 		i.mu.Lock()
 		for _, e := range chunk {
@@ -1273,7 +1371,7 @@ func (i *Importer) processBulkChunk(
 
 	updated := 0
 	if len(conflicts) > 0 {
-		retryErrs, retryErr := i.client.BulkUpsertEntities(ctx, blueprintID, conflicts, true)
+		retryErrs, retryErr := i.postEntityBulk(ctx, blueprintID, conflicts, true)
 		if retryErr != nil {
 			i.mu.Lock()
 			for _, e := range conflicts {
@@ -1523,18 +1621,20 @@ func (i *Importer) importTeams(ctx context.Context, teams []api.Team, result *Re
 const UserBatchSize = 20
 
 // UserStatusForCreate returns the status to set when creating a new user entity.
+// Values must match the _user blueprint's status enum.
 func UserStatusForCreate(user api.User, usersAsDisabled bool) string {
 	if usersAsDisabled {
 		userType, _ := user["type"].(string)
 		if userType != "ADMIN" {
-			return "DISABLED"
+			return "Disabled"
 		}
 	}
-	return "STAGED"
+	return "Staged"
 }
 
 // UserToEntity converts a User API response to a _user blueprint entity payload.
-// Pass statusOverride="" to keep the source status (used for updates).
+// Pass statusOverride="" for updates: status is then omitted so an existing user's status
+// in the target is never changed, since status changes can send invitation emails.
 func UserToEntity(user api.User, statusOverride string) api.Entity {
 	email, _ := user["email"].(string)
 	firstName, _ := user["firstName"].(string)
@@ -1552,6 +1652,8 @@ func UserToEntity(user api.User, statusOverride string) api.Entity {
 	}
 	if statusOverride != "" {
 		props["status"] = statusOverride
+	} else {
+		delete(props, "status")
 	}
 
 	title := strings.TrimSpace(firstName + " " + lastName)
@@ -1565,9 +1667,31 @@ func UserToEntity(user api.User, statusOverride string) api.Entity {
 	}
 }
 
+// withoutUserStatus returns a copy of a _user entity without its status property, so
+// imports never activate or invite users. The CLI sends no status at all: Port assigns
+// it for new users and existing users keep theirs (the upsert uses merge=true).
+func withoutUserStatus(entity api.Entity) api.Entity {
+	props, ok := entity["properties"].(map[string]interface{})
+	if !ok {
+		return entity
+	}
+	stripped := make(api.Entity, len(entity))
+	for k, v := range entity {
+		stripped[k] = v
+	}
+	cleanProps := make(map[string]interface{}, len(props))
+	for k, v := range props {
+		if k != "status" {
+			cleanProps[k] = v
+		}
+	}
+	stripped["properties"] = cleanProps
+	return stripped
+}
+
 // importUsers imports users as _user blueprint entities.
-// New users are created with STAGED status (or DISABLED for non-admins when usersAsDisabled is true).
-// Existing users are updated with source data as-is.
+// New users are created with Staged status (or Disabled for non-admins when usersAsDisabled is true).
+// Existing users are updated with source data but keep their status in the target.
 func (i *Importer) importUsers(ctx context.Context, users []api.User, result *Result, usersAsDisabled bool) {
 	// Index by email for conflict resolution
 	byEmail := make(map[string]api.User, len(users))
@@ -1577,6 +1701,59 @@ func (i *Importer) importUsers(ctx context.Context, users []api.User, result *Re
 		}
 	}
 
+	// Port applies the status of a create request to a user that already exists, even though
+	// it answers 409. Existing users are therefore updated without status and never sent
+	// through the create request.
+	currentUsers, err := i.client.GetUsers(ctx)
+	if err != nil {
+		i.mu.Lock()
+		for email := range byEmail {
+			i.errors.Add(fmt.Errorf("could not check which users already exist: %w", err), "user", email)
+		}
+		i.mu.Unlock()
+		return
+	}
+	existing := make(map[string]bool, len(currentUsers))
+	for _, u := range currentUsers {
+		if email, ok := u["email"].(string); ok {
+			existing[email] = true
+		}
+	}
+	var toCreate, toUpdate []api.User
+	for _, u := range users {
+		email, _ := u["email"].(string)
+		switch {
+		case email == "":
+		case existing[email]:
+			toUpdate = append(toUpdate, u)
+		default:
+			toCreate = append(toCreate, u)
+		}
+	}
+	for start := 0; start < len(toUpdate); start += UserBatchSize {
+		end := min(start+UserBatchSize, len(toUpdate))
+		entities := make([]api.Entity, 0, end-start)
+		for _, u := range toUpdate[start:end] {
+			entities = append(entities, UserToEntity(u, ""))
+		}
+		updateErrs, updateErr := i.client.CreateUserEntitiesBulk(ctx, entities, true)
+		i.mu.Lock()
+		if updateErr != nil {
+			for _, e := range entities {
+				if email, ok := e["identifier"].(string); ok {
+					i.errors.Add(updateErr, "user", email)
+				}
+			}
+		} else {
+			result.UsersUpdated += len(entities) - len(updateErrs)
+			for _, be := range updateErrs {
+				i.errors.Add(fmt.Errorf("%s: %s", be.Error, be.Message), "user", be.Identifier)
+			}
+		}
+		i.mu.Unlock()
+	}
+
+	users = toCreate
 	for start := 0; start < len(users); start += UserBatchSize {
 		end := start + UserBatchSize
 		if end > len(users) {
@@ -1586,9 +1763,6 @@ func (i *Importer) importUsers(ctx context.Context, users []api.User, result *Re
 
 		entities := make([]api.Entity, 0, len(batch))
 		for _, u := range batch {
-			if email, ok := u["email"].(string); !ok || email == "" {
-				continue
-			}
 			status := UserStatusForCreate(u, usersAsDisabled)
 			entities = append(entities, UserToEntity(u, status))
 		}
@@ -1612,7 +1786,8 @@ func (i *Importer) importUsers(ctx context.Context, users []api.User, result *Re
 		result.UsersCreated += len(entities) - len(errs)
 		i.mu.Unlock()
 
-		// Collect conflicting users and re-POST with upsert=true, source data as-is
+		// A user created by someone else since the lookup conflicts: re-POST it with
+		// upsert=true, without status
 		var conflictEntities []api.Entity
 		var nonConflictErrs []api.BulkEntityError
 		for _, be := range errs {
