@@ -60,7 +60,6 @@ type LoginOpts struct {
 }
 
 var clientIds = map[string]string{
-	"https://auth.port.io":            "DEcppuFTwCgBDGxgD2sOyJ0xOQx3p2OP",
 	"https://auth.getport.io":         "DEcppuFTwCgBDGxgD2sOyJ0xOQx3p2OP",
 	"https://auth.us.getport.io":      "OWZg1272IgNmjz7PPYP9bk7K3pzZkIeM",
 	"https://auth.staging.getport.io": "bY90kSHEuHEmQy6vtABmoQITeH4N6SFA",

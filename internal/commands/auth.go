@@ -49,12 +49,15 @@ func registerLogin() *cobra.Command {
 	return cmd
 }
 
-// loginBaseURL returns the login host that belongs to an API URL: api.port.io -> auth.port.io.
-func loginBaseURL(apiURL string) string {
+// loginOpts returns the login that belongs to an API URL. Port's API rejects tokens issued by auth.port.io, so
+// api.port.io shares the login of api.getport.io.
+func loginOpts(org, apiURL string) auth.LoginOpts {
+	audience := strings.TrimSuffix(strings.Replace(apiURL, ".port.io", ".getport.io", 1), "/v1")
+	baseURL := strings.Replace(audience, "api", "auth", 1)
 	if strings.Contains(apiURL, "stg-01") || strings.Contains(apiURL, "localhost") {
-		return "https://auth.staging.getport.io"
+		baseURL = "https://auth.staging.getport.io"
 	}
-	return strings.TrimSuffix(strings.Replace(apiURL, "api", "auth", 1), "/v1")
+	return auth.LoginOpts{Org: org, BaseURL: baseURL, APIURL: audience}
 }
 
 func runLogin(cmd *cobra.Command, org string, withToken bool) error {
@@ -119,11 +122,7 @@ func runLogin(cmd *cobra.Command, org string, withToken bool) error {
 		apiUrl = flags.APIURL
 	}
 
-	token, err := auth.TokenFromOAuth(ctx, auth.LoginOpts{
-		Org:     useOrg,
-		BaseURL: loginBaseURL(apiUrl),
-		APIURL:  strings.TrimSuffix(apiUrl, "/v1"),
-	})
+	token, err := auth.TokenFromOAuth(ctx, loginOpts(useOrg, apiUrl))
 	if err != nil && errors.Is(err, auth.ErrInterrupted) {
 		return err
 	}
