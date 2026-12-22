@@ -1,6 +1,7 @@
 package theme
 
 import (
+	"cmp"
 	"fmt"
 	"image/color"
 	"regexp"
@@ -13,7 +14,23 @@ import (
 
 const Default = "port"
 
-var Builtin = []string{"port", "classic"}
+// builtins are in the order errors list them.
+var builtins = []struct {
+	name    string
+	palette func(dark bool) Palette
+}{
+	{"port", Port},
+	{"classic", func(bool) Palette { return Classic() }},
+}
+
+func builtin(name string, dark bool) (Palette, bool) {
+	for _, b := range builtins {
+		if b.name == name {
+			return b.palette(dark), true
+		}
+	}
+	return Palette{}, false
+}
 
 // A nil LabelBG renders a chip as bold text without a background.
 type Hue struct {
@@ -179,17 +196,17 @@ func Resolve(name string, custom map[string]Spec, dark bool) (Palette, error) {
 	if spec, ok := custom[name]; ok {
 		return spec.resolve(name, dark)
 	}
-	switch name {
-	case "port":
-		return Port(dark), nil
-	case "classic":
-		return Classic(), nil
+	if p, ok := builtin(name, dark); ok {
+		return p, nil
 	}
 	return Palette{}, fmt.Errorf("unknown theme %q (available: %s)", name, strings.Join(Names(custom), ", "))
 }
 
 func Names(custom map[string]Spec) []string {
-	names := slices.Clone(Builtin)
+	names := make([]string, 0, len(builtins)+len(custom))
+	for _, b := range builtins {
+		names = append(names, b.name)
+	}
 	var extra []string
 	for name := range custom {
 		if !slices.Contains(names, name) {
@@ -201,18 +218,13 @@ func Names(custom map[string]Spec) []string {
 }
 
 func (s Spec) resolve(name string, dark bool) (Palette, error) {
-	var p Palette
+	p, ok := builtin(cmp.Or(s.Base, Default), dark)
+	if !ok {
+		return Palette{}, fmt.Errorf("theme %q: unknown base %q (available: %s)", name, s.Base, strings.Join(Names(nil), ", "))
+	}
 	bg := portLightBg
 	if dark {
 		bg = portDarkBg
-	}
-	switch s.Base {
-	case "", "port":
-		p = Port(dark)
-	case "classic":
-		p = Classic()
-	default:
-		return Palette{}, fmt.Errorf("theme %q: base must be \"port\" or \"classic\", not %q", name, s.Base)
 	}
 	p.Name = name
 	if s.Background != "" {

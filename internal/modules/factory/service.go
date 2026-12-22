@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/port-labs/port-cli/internal/modules/factory/port"
+	"github.com/port-labs/port-cli/internal/api"
 )
 
 const (
@@ -18,17 +18,18 @@ const (
 )
 
 type Service struct {
-	client *port.Client
+	client *Client
 }
 
-func NewService(client *port.Client) *Service { return &Service{client: client} }
+func NewService(client *Client) *Service { return &Service{client: client} }
 
 // HomeURL mirrors useClientRoutes' FACTORY.ROOT. Without an orgID, the app opens the org the browser is signed in to.
 func HomeURL(apiURL, orgID string) (string, error) {
-	app, err := port.AppURL(apiURL)
+	apiURL, err := parseAPIURL(apiURL)
 	if err != nil {
 		return "", err
 	}
+	app := appURL(apiURL)
 	if orgID != "" {
 		app += "/" + url.PathEscape(orgID)
 	}
@@ -41,7 +42,7 @@ func (s *Service) WorkItemURL(identifier string) string {
 
 // entityURL mirrors generateEntityURL.
 func (s *Service) entityURL(blueprint, identifier string) string {
-	return fmt.Sprintf("%s/%sEntity?identifier=%s", s.client.AppURL(), blueprint, url.QueryEscape(identifier))
+	return fmt.Sprintf("%s/%sEntity?identifier=%s", appURL(s.client.apiURL), blueprint, url.QueryEscape(identifier))
 }
 
 type searchRequest struct {
@@ -75,9 +76,7 @@ func (s *Service) search(ctx context.Context, blueprint string, req searchReques
 
 var workItemFields = []string{
 	"$identifier", "$title", "$updatedAt",
-	"state", "stage", "factory_line", "line_identifier", "source_url", "progress", "outcome_reason",
-	"waiting_since", "assignee_id", "requested_by_id",
-	"waiting_on_user_ids", "waiting_on_team_ids",
+	"state", "stage", "factory_line", "line_identifier", "source_url",
 }
 
 func (s *Service) ListWorkItems(ctx context.Context, preset Preset) ([]WorkItem, bool, error) {
@@ -107,7 +106,7 @@ func (s *Service) User(ctx context.Context, identifier string) (User, error) {
 
 func (s *Service) findUser(ctx context.Context, identifier Operand, notFound string) (User, error) {
 	entities, _, err := s.search(ctx, UserBlueprint, searchRequest{
-		Query:   both(Rule{Property: "$identifier", Operator: "=", Value: identifier}),
+		Query:   allOf(Rule{Property: "$identifier", Operator: "=", Value: identifier}),
 		Include: []string{"$identifier", "$title", "$team"},
 	})
 	if err != nil {
@@ -304,17 +303,17 @@ func (e *DecisionError) Unwrap() error { return e.Err }
 // decisionError mirrors getDecisionErrorMessage in the frontend.
 func decisionError(err error) error {
 	const defaultMessage = "Something went wrong while sending the answer. Please try again."
-	var apiErr *port.APIError
+	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) {
 		return &DecisionError{Message: defaultMessage, Err: err}
 	}
 	switch {
 	case apiErr.Code == "form_not_ready":
 		return &DecisionError{Message: "The form for this checkpoint isn't open yet. Try again in a few seconds."}
-	case apiErr.Status == http.StatusForbidden:
+	case apiErr.StatusCode == http.StatusForbidden:
 		return &DecisionError{Message: "You don't have permission to answer this checkpoint."}
 	case apiErr.Message != "":
-		return &DecisionError{Message: apiErr.Message}
+		return &DecisionError{Message: cleanText(apiErr.Message)}
 	}
 	return &DecisionError{Message: defaultMessage, Err: err}
 }

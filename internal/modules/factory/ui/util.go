@@ -3,15 +3,15 @@ package ui
 import (
 	"fmt"
 	"net/url"
-	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/cli/browser"
 )
 
 func fit(s string, width int) string {
@@ -110,25 +110,23 @@ func hyperlink(text, target string) string {
 	return lipgloss.NewStyle().Foreground(colorLink).Hyperlink(target).Render(text)
 }
 
-func openBrowser(target string) error {
+// Replaced in tests.
+var openURL = browser.OpenURL
+
+type linkFailedMsg struct{ err error }
+
+// openLink opens the browser in the background, since some openers block until the browser closes.
+func (m *Model) openLink(target string) tea.Cmd {
 	link, err := webURL(target)
 	if err != nil {
-		return err
+		return m.showToast(err.Error(), true)
 	}
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", link)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", link)
-	default:
-		cmd = exec.Command("xdg-open", link)
+	return func() tea.Msg {
+		if err := openURL(link); err != nil {
+			return linkFailedMsg{fmt.Errorf("opening %s: %w", link, err)}
+		}
+		return nil
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("opening %s: %w", link, err)
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
 }
 
 type markdown struct {

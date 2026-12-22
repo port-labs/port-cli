@@ -135,15 +135,14 @@ func TestToWorkItem(t *testing.T) {
 	e := entity{
 		Identifier: "wi-1",
 		Title:      "Fix it",
-		Properties: json.RawMessage(`{"state":"failed","waiting_since":"2026-01-02T03:04:05Z","waiting_on_user_ids":["a@b.io"],"progress":null}`),
+		Properties: json.RawMessage(`{"state":"failed","source_url":null}`),
 		Relations:  json.RawMessage(`{"stage":"bug.fix","factory_line":"bug"}`),
 	}
 	item, err := e.toWorkItem()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item.State != StateFailed || item.Stage != "bug.fix" || item.Line != "bug" || item.Progress != "" ||
-		!reflect.DeepEqual(item.WaitingOnUsers, []string{"a@b.io"}) || item.WaitingSince.Year() != 2026 {
+	if item.State != StateFailed || item.Stage != "bug.fix" || item.Line != "bug" || item.SourceURL != "" {
 		t.Errorf("got %+v", item)
 	}
 
@@ -155,7 +154,6 @@ func TestToWorkItem(t *testing.T) {
 func TestToWorkItemRejectsMalformedFields(t *testing.T) {
 	for name, e := range map[string]entity{
 		"wrong property type": {Identifier: "a", Properties: json.RawMessage(`{"state":5}`)},
-		"bad waiting_since":   {Identifier: "b", Properties: json.RawMessage(`{"waiting_since":"yesterday"}`)},
 		"wrong relation type": {Identifier: "c", Relations: json.RawMessage(`{"stage":["a"]}`)},
 	} {
 		if _, err := e.toWorkItem(); err == nil {

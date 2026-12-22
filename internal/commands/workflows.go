@@ -11,22 +11,12 @@ import (
 	"time"
 
 	"github.com/port-labs/port-cli/internal/api"
-	"github.com/port-labs/port-cli/internal/config"
 	"github.com/spf13/cobra"
 )
 
 // newWorkflowClient builds an API client for the organization selected by --org.
 func newWorkflowClient(cmd *cobra.Command, org string) (*api.Client, error) {
-	flags := GetGlobalFlags(cmd.Context())
-	configManager := config.NewConfigManager(flags.ConfigFile)
-
-	cfg, err := configManager.LoadWithOverrides(flags.ClientID, flags.ClientSecret, flags.APIURL, org)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load configuration: %w", err)
-	}
-
-	useOrg := cfg.GetOrgOrDefault(org)
-	orgConfig, err := cfg.GetOrgConfig(useOrg)
+	configManager, useOrg, orgConfig, err := resolveCommandOrg(cmd, org)
 	if err != nil {
 		return nil, err
 	}

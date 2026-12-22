@@ -12,7 +12,7 @@ port factory --experimental-factory dashboard --web  # open Port Factory in the 
 | `--org` | Use this organization instead of the default one |
 | `--user` | Show another user's work, by user identifier (usually their email). It uses their identifier and teams instead of your login |
 | `--theme` | Choose a [theme](#themes) |
-| `--web` | Open Port Factory in the browser. Can't be combined with `--user` or `--theme` |
+| `--web` | Open Port Factory in the browser, on the organization you're logged in to with `port auth login`. Without a login, for example with client credentials only, it opens whichever organization the browser is signed in to. Can't be combined with `--user` or `--theme` |
 
 It uses the CLI's credentials. Log in with `port auth login`: "My work" is resolved from the signed-in user, so client credentials work only if they act as a user, or together with `--user`.
 
@@ -25,7 +25,7 @@ There are two dashboards, the same views as in the web app's Factory section. Pr
 | Tab | Shows |
 | --- | --- |
 | **Waiting for me** | Items waiting on you or your teams that are *awaiting input* or *failed* |
-| **My active work** | Items waiting on you, assigned to you, or requested by you that are *queued*, *awaiting input*, *running*, or *failed* |
+| **My active work** | Items waiting on you or your teams, assigned to you, or requested by you that are *queued*, *awaiting input*, *running*, or *failed* |
 | **My past work** | Items assigned to or requested by you that are *done* or *cancelled* |
 
 ### Factory work
@@ -37,17 +37,19 @@ There are two dashboards, the same views as in the web app's Factory section. Pr
 
 `enter` opens a work item. Like the web page, it has a stage rail, a panel for the selected stage (progress, tries, pull requests, artifacts, checks), and the work item details. Narrow terminals stack these.
 
-Both dashboards group rows by factory line, like the web pages, with the newest update first in each line. The open dashboard refreshes every 30 seconds, and again when you switch to it. An open work item refreshes every 10 seconds until it closes.
+Both dashboards group rows by factory line, like the web pages, with the newest update first in each line. A tab loads at most 1,000 items, and past that the newest ones can be missing. The open dashboard refreshes every 30 seconds, and again when you switch to it. An open work item refreshes every 10 seconds until it closes.
 
 ### Keys
 
 | Where | Key | Does |
 | --- | --- | --- |
 | List | `↑↓` `j k`, `ctrl+d ctrl+u` (half page), `g G` | Move |
-| | `tab` `shift+tab`, `1`–`3` | Switch preset |
+| | `tab` `shift+tab`, `←→` `h l`, `1`–`3` | Switch tab |
 | | `d` / `D` | Next / previous dashboard |
-| | `/` | Filter by title |
+| | `/`, then `enter` | Filter by title or identifier |
+| | `esc` | Clear the filter |
 | | `enter` | Open the work item |
+| | `q` | Quit |
 | List & item | `i` | Provide input (approve, reject, answer questions), when you, your team, or your role can answer |
 | | `r` | Retry a failed item (asks first) |
 | | `t` | Take over a running or failed stage, with optional guidance. If the stage is already yours, it says so instead |
@@ -58,10 +60,11 @@ Both dashboards group rows by factory line, like the web pages, with the newest 
 | | `←→` `h l` | Pick a stage in the stage rail |
 | | `e` | Open the stage's agent session |
 | | `p` / `P` | Open the pull request on its git provider / its page in Port, when the work item has one. With several, click a link in the stage panel |
-| | `esc` | Back |
+| | `esc`, `q` | Back |
 | Input form | `tab`, `←→`, `enter` | Move between fields and buttons, press a button |
 | | `ctrl+d ctrl+u` | Scroll, even while typing in a field |
-| Anywhere | `q`, `ctrl+c` | Quit |
+| | `esc` | Close the form without answering |
+| Anywhere | `ctrl+c` | Quit |
 
 ## Themes
 
@@ -96,4 +99,4 @@ pr_open = "#8be9fd"      # open pull requests
 pr_merged = "#bd93f9"    # merged pull requests
 ```
 
-Colors are `#rrggbb`, `#rgb`, or an ANSI color number (`"0"` to `"255"`) to follow your terminal's palette. A misspelled setting or a bad color stops the program with an error.
+Colors are `#rrggbb`, `#rgb`, or an ANSI color number (`"0"` to `"255"`) to follow your terminal's palette. `background` must be a hex color. A misspelled setting or a bad color stops the program with an error.

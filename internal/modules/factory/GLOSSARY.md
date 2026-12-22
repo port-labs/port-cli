@@ -7,10 +7,10 @@ The vocabulary of Port's Software Factory as the terminal UI shows it: work item
 ### Work
 
 **Assignee**:
-The user a work item is assigned to. Together with the requester, it decides whose work item appears under "My work".
+The user a work item is assigned to.
 
 **Dashboard**:
-One of the two collections of work item lists: My work, which holds the viewer's items, and Factory work, which holds every item in the organization. Each dashboard is a set of presets.
+One of the two collections of work item lists: My work, which holds the items that wait on the viewer or their teams, or that the viewer is the assignee or requester of, and Factory work, which holds every item in the organization. Each dashboard is a set of presets.
 
 **Factory line**:
 An ordered sequence of stages that a work item travels through from start to finish. Work items are grouped by their line in the lists.
@@ -24,7 +24,7 @@ How a closed stage run ended, such as success, rejected, changes requested, need
 A named, fixed query over work items, shown as a tab on a dashboard, such as "Waiting for me" or "Past work".
 
 **Requester**:
-The user who asked for a work item. Together with the assignee, it decides whose work item appears under "My work".
+The user who asked for a work item.
 
 **Work item**:
 A unit of work moving through a factory line, usually created from an external source such as a Jira issue or GitHub issue. At any moment it sits at one stage and in one state.
@@ -45,7 +45,7 @@ A named output a stage run produces, such as a markdown document, a URL, or stru
 What does the work of a stage: a human, a custom workflow, or a managed agent such as Claude, Devin, Factory AI, or Foundry.
 
 **Human intervention**:
-A recorded instance of a person stepping in to steer or finish a stage run's work. A run counts as taken over once it has one.
+A recorded instance of a person stepping in to steer or finish a stage run's work. An open run that a human executes counts as taken over once it has one.
 
 **Max tries**:
 The number of tries a stage allows before it runs out. Stages with a configured stage entity default to three, and stages without one have no limit.

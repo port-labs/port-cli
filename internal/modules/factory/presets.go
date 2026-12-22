@@ -85,7 +85,7 @@ func stateIn(states ...State) Rule {
 	return Rule{Property: "state", Operator: "in", Value: values}
 }
 
-func either(rules ...[]Node) Query {
+func anyOf(rules ...[]Node) Query {
 	var all []Node
 	for _, r := range rules {
 		all = append(all, r...)
@@ -93,7 +93,7 @@ func either(rules ...[]Node) Query {
 	return Query{Combinator: "or", Rules: all}
 }
 
-func both(queries ...Node) Query {
+func allOf(queries ...Node) Query {
 	return Query{Combinator: "and", Rules: queries}
 }
 
@@ -102,14 +102,14 @@ func (s Subject) Presets() []Preset {
 		{
 			Identifier: "waiting_for_me",
 			Title:      "Waiting for me",
-			Query:      both(either(s.waitingForMeRules()), stateIn(StateAwaitingInput, StateFailed)),
+			Query:      allOf(anyOf(s.waitingForMeRules()), stateIn(StateAwaitingInput, StateFailed)),
 			Empty:      "No work items are waiting for you or your teams.",
 		},
 		{
 			Identifier: "active_work",
 			Title:      "My active work",
-			Query: both(
-				either(s.waitingForMeRules(), s.assigneeOrRequesterRules()),
+			Query: allOf(
+				anyOf(s.waitingForMeRules(), s.assigneeOrRequesterRules()),
 				stateIn(StateQueued, StateAwaitingInput, StateRunning, StateFailed),
 			),
 			Empty: "You have no active work items.",
@@ -117,7 +117,7 @@ func (s Subject) Presets() []Preset {
 		{
 			Identifier: "past_work",
 			Title:      "My past work",
-			Query:      both(either(s.assigneeOrRequesterRules()), stateIn(StateDone, StateCancelled)),
+			Query:      allOf(anyOf(s.assigneeOrRequesterRules()), stateIn(StateDone, StateCancelled)),
 			Empty:      "You have no finished work items.",
 		},
 	}
@@ -128,13 +128,13 @@ func FactoryWorkPresets() []Preset {
 		{
 			Identifier: "active_work",
 			Title:      "Active work",
-			Query:      both(stateIn(StateQueued, StateAwaitingInput, StateRunning, StateFailed)),
+			Query:      allOf(stateIn(StateQueued, StateAwaitingInput, StateRunning, StateFailed)),
 			Empty:      "No work items are in progress.",
 		},
 		{
 			Identifier: "past_work",
 			Title:      "Past work",
-			Query:      both(stateIn(StateDone, StateCancelled)),
+			Query:      allOf(stateIn(StateDone, StateCancelled)),
 			Empty:      "No work items have finished yet.",
 		},
 	}

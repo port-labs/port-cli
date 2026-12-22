@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"time"
@@ -70,6 +72,28 @@ func (c *Client) Request(ctx context.Context, params RequestParams) (any, error)
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 	return result, nil
+}
+
+// RequestOnce sends a request without retrying it, and decodes the answer into out unless out is nil or the
+// answer is empty.
+func (c *Client) RequestOnce(ctx context.Context, params RequestParams, out any) error {
+	query := url.Values{}
+	for k, v := range params.Params {
+		query.Set(k, v)
+	}
+	resp, err := c.requestOnce(ctx, params.Method, params.Endpoint, params.Data, query)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if out == nil {
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("failed to decode response: %w", err)
+	}
+	return nil
 }
 
 // GetBlueprints retrieves all blueprints.

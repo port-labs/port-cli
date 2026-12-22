@@ -3,9 +3,8 @@
 The terminal UI behind `port factory dashboard` (`internal/commands/factory.go`). It mirrors the web app's Factory
 pages. `GLOSSARY.md` defines the domain terms, and `docs/factory.md` is the user guide.
 
-- `.`: work item queries (dashboard presets), detail, and actions
-- `port`: HTTP client and token source. It isn't `internal/api`: it never follows redirects or resends an action, renews
-  the token during a long session, and cleans responses for the terminal
+- `.`: work item queries (dashboard presets), detail, and actions. `Client` wraps `internal/api`: it renews the login
+  during a long session, sends each request once, refuses redirects, and cleans responses for the terminal
 - `theme`: the `port` and `classic` palettes, and custom themes
 - `settings`: the `factory.toml` file
 - `ui`: bubbletea models for the list, detail, input form, and modals
@@ -28,12 +27,13 @@ Facts the frontend doesn't make obvious:
 These differences from the web app are deliberate; keep them unless the user asks:
 
 - Retry asks for confirmation first, because it changes production work.
+- The cancel dialog names the work item.
 - Each preset has its own empty-state copy.
 - The take-over dialog has no "Copy prompt for my agent".
 
 ## Terminal safety
 
-API text is untrusted terminal output: a title can carry escape sequences. `port.Client.Do` cleans every decoded
+API text is untrusted terminal output: a title can carry escape sequences. `Client.Do` cleans every decoded
 response; raw JSON (`json.RawMessage`) escapes that, so clean it where you decode it. Links from work item data open
 only when they're http(s).
 

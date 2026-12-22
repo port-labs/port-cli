@@ -1,8 +1,6 @@
 package ui
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -359,7 +357,7 @@ func renderPanel(data *factory.Detail, p factory.StagePanel, prs pullRequests, w
 			who = append(who, "worked by "+run.WorkedBy)
 		}
 		if run.ExecutorURL != "" {
-			who = append(who, lipgloss.NewStyle().Foreground(colorLink).Hyperlink(run.ExecutorURL).Render("session ↗")+
+			who = append(who, hyperlink("session ↗", run.ExecutorURL)+
 				styleMuted.Render(" (e)"))
 		}
 		if len(who) > 0 {
@@ -574,11 +572,10 @@ func artifactValue(a factory.Artifact, width int, md *markdown) string {
 	case a.Type == "markdown":
 		return strings.Trim(md.render(text, width), "\n")
 	case a.Type == "url" || (strings.HasPrefix(text, "http") && !strings.ContainsAny(text, " \n")):
-		return lipgloss.NewStyle().Foreground(colorLink).Hyperlink(text).Render(text)
+		return hyperlink(text, text)
 	case a.Type == "json" || a.Type == "array":
-		var buf bytes.Buffer
-		if json.Indent(&buf, a.Value, "", "  ") == nil {
-			return lipgloss.NewStyle().Width(width).Foreground(colorMuted).Render(buf.String())
+		if indented, ok := a.IndentedJSON(); ok {
+			return lipgloss.NewStyle().Width(width).Foreground(colorMuted).Render(indented)
 		}
 	}
 	if t, ok := parseTime(text); ok {
@@ -603,7 +600,7 @@ func renderSide(data *factory.Detail, prs pullRequests, width int) string {
 
 	var b strings.Builder
 	if src := w.Source.URL; src != "" {
-		b.WriteString(row("Source", lipgloss.NewStyle().Foreground(colorLink).Hyperlink(src).Render(fit(shortURL(src), valueWidth-4))+styleMuted.Render(" (s)")))
+		b.WriteString(row("Source", hyperlink(fit(shortURL(src), valueWidth-4), src)+styleMuted.Render(" (s)")))
 	}
 	b.WriteString(row("Line", fit(w.Line, valueWidth)))
 	b.WriteString(row("Requested by", w.RequestedBy))

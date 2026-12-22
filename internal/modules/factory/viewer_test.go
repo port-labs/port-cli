@@ -6,24 +6,13 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
-
-	"github.com/port-labs/port-cli/internal/modules/factory/port"
 )
-
-type staticTokens struct{}
-
-func (staticTokens) Token(context.Context) (string, error) { return "t", nil }
-func (staticTokens) Invalidate()                           {}
 
 func newTestService(t *testing.T, handler http.HandlerFunc) *Service {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	client, err := port.NewClient(srv.URL, staticTokens{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return NewService(client)
+	return NewService(newTestClient(t, srv.URL))
 }
 
 func TestRespondersIncludesMirrorsIsPendingInputResponder(t *testing.T) {

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -187,6 +188,7 @@ func TestOnlyTheNewestDetailRefreshKeepsTicking(t *testing.T) {
 	m := New(Options{})
 	m.screen = screenDetail
 	m.detail = newDetailModel("wi", "")
+	m.detail.open = true
 	_ = m.detailTick("wi")
 	stale := m.detailTickSeq
 	_ = m.detailTick("wi") // a manual refresh re-arms the timer
@@ -227,5 +229,25 @@ func TestPullRequestsRendering(t *testing.T) {
 	}
 	if strings.Contains(ansi.Strip(renderPullRequests(three, 80)), "(p)") {
 		t.Error("only a lone pull request offers the p key")
+	}
+}
+
+func TestOpenLinkReportsFailures(t *testing.T) {
+	original := openURL
+	t.Cleanup(func() { openURL = original })
+	var opened []string
+	openURL = func(url string) error {
+		opened = append(opened, url)
+		return errors.New("no browser")
+	}
+
+	m := New(Options{})
+	m.openLink("file:///etc/passwd")
+	if len(opened) != 0 || !strings.Contains(m.toast, "only http and https") {
+		t.Errorf("opened %v, toast %q: want an unsafe link refused", opened, m.toast)
+	}
+	updated, _ := m.Update(m.openLink("https://example.com")())
+	if got := updated.(Model).toast; len(opened) != 1 || !strings.Contains(got, "no browser") {
+		t.Errorf("opened %v, toast %q: want the browser error", opened, got)
 	}
 }

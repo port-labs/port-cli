@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/port-labs/port-cli/internal/modules/factory/port"
 )
 
 const (
@@ -61,20 +59,13 @@ func (s State) CanTakeOver() bool { return s == StateRunning || s == StateFailed
 func (s State) CanRetry() bool    { return s == StateFailed }
 
 type WorkItem struct {
-	Identifier     string
-	Title          string
-	State          State
-	Stage          string // stage entity identifier, "<line>.<stage>"
-	Line           string
-	SourceURL      string
-	Progress       string
-	OutcomeReason  string
-	UpdatedAt      time.Time
-	WaitingSince   time.Time
-	AssigneeID     string
-	RequestedByID  string
-	WaitingOnUsers []string
-	WaitingOnTeams []string
+	Identifier string
+	Title      string
+	State      State
+	Stage      string // stage entity identifier, "<line>.<stage>"
+	Line       string
+	SourceURL  string
+	UpdatedAt  time.Time
 }
 
 type entity struct {
@@ -93,22 +84,15 @@ func decodeFields(raw json.RawMessage, out any) error {
 	if err := json.Unmarshal(raw, out); err != nil {
 		return err
 	}
-	port.CleanStrings(out)
+	cleanStrings(out)
 	return nil
 }
 
 func (e entity) toWorkItem() (WorkItem, error) {
 	var props struct {
-		State            State    `json:"state"`
-		LineIdentifier   string   `json:"line_identifier"`
-		SourceURL        string   `json:"source_url"`
-		Progress         string   `json:"progress"`
-		OutcomeReason    string   `json:"outcome_reason"`
-		AssigneeID       string   `json:"assignee_id"`
-		RequestedByID    string   `json:"requested_by_id"`
-		WaitingOnUserIDs []string `json:"waiting_on_user_ids"`
-		WaitingOnTeamIDs []string `json:"waiting_on_team_ids"`
-		WaitingSince     string   `json:"waiting_since"`
+		State          State  `json:"state"`
+		LineIdentifier string `json:"line_identifier"`
+		SourceURL      string `json:"source_url"`
 	}
 	var relations struct {
 		Stage       string `json:"stage"`
@@ -122,26 +106,13 @@ func (e entity) toWorkItem() (WorkItem, error) {
 	}
 
 	item := WorkItem{
-		Identifier:     e.Identifier,
-		Title:          e.Title,
-		State:          props.State,
-		Stage:          relations.Stage,
-		Line:           props.LineIdentifier,
-		SourceURL:      props.SourceURL,
-		Progress:       props.Progress,
-		OutcomeReason:  props.OutcomeReason,
-		UpdatedAt:      e.UpdatedAt,
-		AssigneeID:     props.AssigneeID,
-		RequestedByID:  props.RequestedByID,
-		WaitingOnUsers: props.WaitingOnUserIDs,
-		WaitingOnTeams: props.WaitingOnTeamIDs,
-	}
-	if props.WaitingSince != "" {
-		since, err := time.Parse(time.RFC3339, props.WaitingSince)
-		if err != nil {
-			return WorkItem{}, fmt.Errorf("work item %s waiting_since: %w", e.Identifier, err)
-		}
-		item.WaitingSince = since
+		Identifier: e.Identifier,
+		Title:      e.Title,
+		State:      props.State,
+		Stage:      relations.Stage,
+		Line:       props.LineIdentifier,
+		SourceURL:  props.SourceURL,
+		UpdatedAt:  e.UpdatedAt,
 	}
 	if item.Line == "" {
 		item.Line = relations.FactoryLine
@@ -348,12 +319,20 @@ type Artifact struct {
 
 func (a Artifact) Text() string { return jsonText(a.Value) }
 
+func (a Artifact) IndentedJSON() (text string, ok bool) {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, a.Value, "", "  "); err != nil {
+		return "", false
+	}
+	return cleanText(buf.String()), true
+}
+
 func jsonText(raw json.RawMessage) string {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return port.CleanText(s)
+		return cleanText(s)
 	}
-	return string(raw)
+	return cleanText(string(raw))
 }
 
 type PendingInput struct {
@@ -446,7 +425,7 @@ func objectKeys(raw json.RawMessage) ([]string, error) {
 		if err := dec.Decode(&skip); err != nil {
 			return nil, err
 		}
-		keys = append(keys, port.CleanText(key))
+		keys = append(keys, cleanText(key))
 	}
 	return keys, nil
 }
@@ -472,7 +451,7 @@ func (p InputProperty) EnumOptions() []string {
 func (p InputProperty) DefaultString() string {
 	var s string
 	if len(p.Default) > 0 && json.Unmarshal(p.Default, &s) == nil {
-		return port.CleanText(s)
+		return cleanText(s)
 	}
 	return ""
 }

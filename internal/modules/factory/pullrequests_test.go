@@ -74,6 +74,9 @@ func TestPullRequestLabels(t *testing.T) {
 	if PullRequestOpen.Label() != "Open" || PullRequestUnknown.Label() != "Unknown" {
 		t.Error("status labels")
 	}
+	if got := PullRequestStatus("état").Label(); got != "État" {
+		t.Errorf("label = %q", got)
+	}
 	if got := LabelFor(ReviewStatusLabels, "review_required"); got.Label != "Review required" || got.Color != "yellow" {
 		t.Errorf("review_required = %+v", got)
 	}

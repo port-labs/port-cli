@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/port-labs/port-cli/internal/modules/factory/port"
+	"github.com/port-labs/port-cli/internal/api"
 )
 
 func TestDecisionErrorMirrorsGetDecisionErrorMessage(t *testing.T) {
@@ -17,10 +17,10 @@ func TestDecisionErrorMirrorsGetDecisionErrorMessage(t *testing.T) {
 		err  error
 		want string
 	}{
-		{&port.APIError{Status: http.StatusConflict, Code: "form_not_ready"}, "The form for this checkpoint isn't open yet. Try again in a few seconds."},
-		{&port.APIError{Status: http.StatusForbidden}, "You don't have permission to answer this checkpoint."},
-		{&port.APIError{Status: http.StatusBadRequest, Message: "fields.reason is required"}, "fields.reason is required"},
-		{&port.APIError{Status: http.StatusInternalServerError}, "Something went wrong while sending the answer. Please try again. (port api 500)"},
+		{&api.APIError{StatusCode: http.StatusConflict, Code: "form_not_ready"}, "The form for this checkpoint isn't open yet. Try again in a few seconds."},
+		{&api.APIError{StatusCode: http.StatusForbidden}, "You don't have permission to answer this checkpoint."},
+		{&api.APIError{StatusCode: http.StatusBadRequest, Message: "fields.reason is required"}, "fields.reason is required"},
+		{newRequestError(&api.APIError{StatusCode: http.StatusInternalServerError}), "Something went wrong while sending the answer. Please try again. (port api 500)"},
 		{network, "Something went wrong while sending the answer. Please try again. (dial tcp: refused)"},
 	} {
 		if got := decisionError(tc.err).Error(); got != tc.want {
@@ -92,15 +92,22 @@ func TestDisplayHelpers(t *testing.T) {
 }
 
 func TestDecodedPropertiesAreCleaned(t *testing.T) {
-	e := entity{Identifier: "wi", Properties: json.RawMessage(`{"state":"running","progress":"50%\u001b[2J"}`)}
+	e := entity{Identifier: "wi", Properties: json.RawMessage(`{"state":"running","source_url":"https://x.io/\u001b[2J"}`)}
 	item, err := e.toWorkItem()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item.Progress != "50%[2J" {
-		t.Errorf("progress = %q", item.Progress)
+	if item.SourceURL != "https://x.io/[2J" {
+		t.Errorf("source URL = %q", item.SourceURL)
 	}
 	if got := jsonText(json.RawMessage(`"a\u001bb"`)); got != "ab" {
 		t.Errorf("jsonText = %q", got)
+	}
+	raw := json.RawMessage("{\"a\":\"x\u009b2Jy\"}")
+	if got := jsonText(raw); got != `{"a":"x2Jy"}` {
+		t.Errorf("jsonText of an object = %q", got)
+	}
+	if got, ok := (Artifact{Value: raw}).IndentedJSON(); !ok || got != "{\n  \"a\": \"x2Jy\"\n}" {
+		t.Errorf("IndentedJSON = %q, %v", got, ok)
 	}
 }

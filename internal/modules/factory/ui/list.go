@@ -123,24 +123,31 @@ func (l *listModel) find(identifier string) (factory.WorkItem, bool) {
 }
 
 func (l *listModel) move(delta int) {
-	n := len(l.visible())
-	if n == 0 {
-		l.cursor = 0
-		return
+	l.selectAt(l.cursor + delta)
+}
+
+// selectAt remembers the item under the cursor, so a refresh that reorders the list can't swap it for another.
+func (l *listModel) selectAt(i int) {
+	items := l.visible()
+	l.cursor, l.selectedID = min(max(i, 0), max(len(items)-1, 0)), ""
+	if len(items) > 0 {
+		l.selectedID = items[l.cursor].Identifier
 	}
-	l.cursor = min(max(l.cursor+delta, 0), n-1)
-	l.selectedID = l.visible()[l.cursor].Identifier
+}
+
+func (l *listModel) setLines(lines factory.Lines) {
+	l.lines = lines
+	l.restoreSelection()
 }
 
 func (l *listModel) restoreSelection() {
-	items := l.visible()
-	for i, item := range items {
+	for i, item := range l.visible() {
 		if item.Identifier == l.selectedID {
 			l.cursor = i
 			return
 		}
 	}
-	l.cursor = min(l.cursor, max(len(items)-1, 0))
+	l.selectAt(l.cursor)
 }
 
 func (l *listModel) switchPreset(delta int) {
@@ -154,7 +161,8 @@ func (l *listModel) selectPreset(i int) {
 	if i < 0 || i >= len(l.data) || i == l.active {
 		return
 	}
-	l.active, l.cursor, l.offset, l.selectedID = i, 0, 0, ""
+	l.active, l.offset = i, 0
+	l.selectAt(0)
 }
 
 func (l *listModel) startFilter() tea.Cmd {
@@ -164,7 +172,8 @@ func (l *listModel) startFilter() tea.Cmd {
 
 func (l *listModel) clearFilter() {
 	l.filter.SetValue("")
-	l.cursor, l.offset = 0, 0
+	l.offset = 0
+	l.selectAt(0)
 }
 
 func (l *listModel) updateFilter(msg tea.KeyPressMsg) tea.Cmd {
@@ -181,7 +190,8 @@ func (l *listModel) updateFilter(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	var cmd tea.Cmd
 	l.filter, cmd = l.filter.Update(msg)
-	l.cursor, l.offset = 0, 0
+	l.offset = 0
+	l.selectAt(0)
 	return cmd
 }
 

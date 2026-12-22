@@ -73,7 +73,12 @@ type ClientOpts struct {
 	ClientSecret string
 	APIURL       string
 	Timeout      time.Duration
+	// CheckRedirect replaces the HTTP client's redirect policy when set.
+	CheckRedirect func(req *http.Request, via []*http.Request) error
 }
+
+// DefaultAPIURL is the API of Port's EU region.
+const DefaultAPIURL = "https://api.getport.io/v1"
 
 // NewClient creates a new Port API client.
 func NewClient(opts ClientOpts) *Client {
@@ -84,7 +89,7 @@ func NewClient(opts ClientOpts) *Client {
 	timeout := opts.Timeout
 
 	if apiURL == "" {
-		apiURL = "https://api.getport.io/v1"
+		apiURL = DefaultAPIURL
 	}
 
 	if timeout == 0 {
@@ -102,12 +107,18 @@ func NewClient(opts ClientOpts) *Client {
 	}
 	return &Client{
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:       timeout,
+			CheckRedirect: opts.CheckRedirect,
 		},
 		tokenMgr: tm,
 		apiURL:   apiURL,
 		timeout:  timeout,
 	}
+}
+
+// SetToken replaces the token the client sends, such as after renewing a login.
+func (c *Client) SetToken(token *auth.Token) {
+	c.tokenMgr.SetToken(token.Token, token.Claims.Expiry)
 }
 
 // getToken gets or refreshes the authentication token.

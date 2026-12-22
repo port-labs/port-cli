@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Mirrors the frontend's WorkItemOverview widget and RunStages utils.
@@ -399,11 +401,15 @@ var keySeparatorRE = regexp.MustCompile(`[_-]+`)
 
 // Humanize mirrors humanizeKey.
 func Humanize(key string) string {
-	s := strings.TrimSpace(keySeparatorRE.ReplaceAllString(key, " "))
+	return upperFirst(strings.TrimSpace(keySeparatorRE.ReplaceAllString(key, " ")))
+}
+
+func upperFirst(s string) string {
 	if s == "" {
 		return s
 	}
-	return strings.ToUpper(s[:1]) + s[1:]
+	first, size := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(first)) + s[size:]
 }
 
 // expectedArtifacts mirrors getExpectedArtifacts.

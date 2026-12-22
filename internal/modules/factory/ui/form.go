@@ -147,7 +147,7 @@ func (f *formModel) editable() []*formField {
 func (f *formModel) focusCount() int { return len(f.editable()) + len(f.buttons) }
 
 func (f *formModel) focusedButton() int {
-	if i := f.focus - len(f.editable()); i >= 0 {
+	if i := f.focus - len(f.editable()); i >= 0 && i < len(f.buttons) {
 		return i
 	}
 	return -1
@@ -211,6 +211,9 @@ func (f *formModel) handleKey(msg tea.KeyPressMsg) (submit tea.Cmd, cmd tea.Cmd)
 		return nil, nil
 	}
 	n := f.focusCount()
+	if n == 0 && (msg.String() == "tab" || msg.String() == "shift+tab") {
+		return nil, nil
+	}
 	switch msg.String() {
 	case "tab":
 		f.focus = (f.focus + 1) % n

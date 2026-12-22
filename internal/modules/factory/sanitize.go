@@ -1,4 +1,4 @@
-package port
+package factory
 
 import (
 	"reflect"
@@ -7,7 +7,7 @@ import (
 )
 
 // Text from the API mustn't send escape sequences to the terminal.
-func CleanText(s string) string {
+func cleanText(s string) string {
 	if !strings.ContainsFunc(s, isUnsafeControl) {
 		return s
 	}
@@ -22,7 +22,7 @@ func CleanText(s string) string {
 func isUnsafeControl(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }
 
 // Raw JSON is left alone; clean it when decoding it.
-func CleanStrings(v any) { cleanValue(reflect.ValueOf(v)) }
+func cleanStrings(v any) { cleanValue(reflect.ValueOf(v)) }
 
 func cleanValue(v reflect.Value) {
 	switch v.Kind() {
@@ -51,14 +51,14 @@ func cleanValue(v reflect.Value) {
 			cleanValue(elem)
 			newKey := key
 			if key.Kind() == reflect.String {
-				newKey = reflect.ValueOf(CleanText(key.String())).Convert(key.Type())
+				newKey = reflect.ValueOf(cleanText(key.String())).Convert(key.Type())
 				v.SetMapIndex(key, reflect.Value{})
 			}
 			v.SetMapIndex(newKey, elem)
 		}
 	case reflect.String:
 		if v.CanSet() {
-			v.SetString(CleanText(v.String()))
+			v.SetString(cleanText(v.String()))
 		}
 	}
 }

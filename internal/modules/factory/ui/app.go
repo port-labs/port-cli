@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +63,8 @@ type Model struct {
 	details    map[string]*factory.Detail
 	answerable map[string]bool
 	checking   map[string]bool
+	lastCheck  map[string]int // checkSeq when an item was last checked
+	checkSeq   int
 
 	detailTickSeq int // only the newest detail refresh chain keeps ticking
 
@@ -88,6 +92,7 @@ func New(opts Options) Model {
 		details:    map[string]*factory.Detail{},
 		answerable: map[string]bool{},
 		checking:   map[string]bool{},
+		lastCheck:  map[string]int{},
 		dashboards: []dashboard{
 			{title: "My work", list: newListModel()},
 			{title: "Factory work", presets: factory.FactoryWorkPresets(), list: newListModel()},
@@ -315,6 +320,10 @@ func (m *Model) detailTick(identifier string) tea.Cmd {
 	return tea.Tick(detailRefreshEvery, func(time.Time) tea.Msg { return detailTickMsg{identifier: identifier, seq: seq} })
 }
 
+func (m *Model) refreshesDetail(identifier string) bool {
+	return m.detail.open && m.detail.identifier == identifier && m.detail.live()
+}
+
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(m.loadUser(), m.loadSession(), m.loadStages(), m.loadLines(), m.spinner.Tick, listTick())
 }
@@ -362,7 +371,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.showToast("Couldn't load factory lines: "+msg.err.Error(), true)
 		}
 		for i := range m.dashboards {
-			m.dashboards[i].list.lines = msg.lines
+			m.dashboards[i].list.setLines(msg.lines)
 		}
 		return m, nil
 
@@ -403,10 +412,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.loadAllPresets(), listTick())
 
 	case detailTickMsg:
-		if msg.seq == m.detailTickSeq && m.screen == screenDetail && m.detail.identifier == msg.identifier && m.detail.live() {
-			return m, m.loadDetail(msg.identifier, false)
+		if msg.seq != m.detailTickSeq || !m.refreshesDetail(msg.identifier) {
+			return m, nil
 		}
-		return m, nil
+		if m.screen != screenDetail {
+			return m, m.detailTick(msg.identifier) // wait for the input form to close
+		}
+		return m, m.loadDetail(msg.identifier, false)
+
+	case linkFailedMsg:
+		return m, m.showToast(msg.err.Error(), true)
 
 	case toastExpiredMsg:
 		if msg.seq == m.toastSeq {
@@ -436,20 +451,22 @@ func (m Model) forward(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // checkPendingInputs mirrors AwaitingInputActionCell: Provide input needs an open input.
 func (m *Model) checkPendingInputs(items []factory.WorkItem) tea.Cmd {
-	var cmds []tea.Cmd
+	var due []string
 	for _, item := range items {
-		if item.State != factory.StateAwaitingInput {
-			continue
-		}
-		if len(cmds) == maxPendingChecks {
-			break
-		}
 		// Presets overlap, so the same item can arrive from several at once.
-		if m.checking[item.Identifier] {
-			continue
+		if item.State == factory.StateAwaitingInput && !m.checking[item.Identifier] {
+			due = append(due, item.Identifier)
 		}
-		m.checking[item.Identifier] = true
-		cmds = append(cmds, m.loadDetail(item.Identifier, true))
+	}
+	// Longest unchecked first, so every item gets its turn when there are more than one refresh can check.
+	slices.SortStableFunc(due, func(a, b string) int { return cmp.Compare(m.lastCheck[a], m.lastCheck[b]) })
+
+	var cmds []tea.Cmd
+	for _, identifier := range due[:min(len(due), maxPendingChecks)] {
+		m.checkSeq++
+		m.lastCheck[identifier] = m.checkSeq
+		m.checking[identifier] = true
+		cmds = append(cmds, m.loadDetail(identifier, true))
 	}
 	return tea.Batch(cmds...)
 }
@@ -471,24 +488,42 @@ func (m Model) onDetailLoaded(msg detailLoadedMsg) (tea.Model, tea.Cmd) {
 			m.detail.err = msg.err
 			m.detail.rebuild(m.md, m.stages)
 		}
-		return m, m.showToast(msg.err.Error(), true)
+		cmds := []tea.Cmd{m.showToast(msg.err.Error(), true)}
+		if m.refreshesDetail(msg.identifier) {
+			cmds = append(cmds, m.detailTick(msg.identifier))
+		}
+		return m, tea.Batch(cmds...)
 	}
 
 	m.details[msg.identifier] = msg.detail
 	m.answerable[msg.identifier] = m.viewer.CanAnswer(msg.detail.PendingInput)
 
 	var cmds []tea.Cmd
-	if msg.takeOver {
+	// The user may have moved on while it loaded, and the dialog would take their next enter.
+	if msg.takeOver && m.focusedItem() == msg.identifier {
 		cmds = append(cmds, m.openTakeOver(msg.identifier))
 	}
 	if m.detail.identifier == msg.identifier && m.screen != screenList {
-		firstLoad := m.detail.data == nil
 		m.detail.setData(msg.detail, m.md, m.stages)
-		if m.screen == screenDetail && (firstLoad || m.detail.live()) && !msg.pendingCheck {
+		if m.refreshesDetail(msg.identifier) && !msg.pendingCheck {
 			cmds = append(cmds, m.detailTick(msg.identifier))
 		}
 	}
 	return m, tea.Batch(cmds...)
+}
+
+// focusedItem is the work item that item actions apply to, or "" while a dialog, form or filter has the keyboard.
+func (m *Model) focusedItem() string {
+	switch {
+	case m.modal != nil:
+		return ""
+	case m.screen == screenDetail:
+		return m.detail.identifier
+	case m.screen == screenList && !m.list().filtering:
+		item, _ := m.list().selected()
+		return item.Identifier
+	}
+	return ""
 }
 
 func (m Model) viewerEmail() string {
@@ -526,14 +561,15 @@ func (m *Model) openTakeOver(identifier string) tea.Cmd {
 
 func (m Model) onDecisionDone(msg decisionDoneMsg) (tea.Model, tea.Cmd) {
 	m.inFlight--
-	if m.form != nil {
-		m.form.submitting = false
-	}
+	// The user may have closed the form, or opened another item's, while the answer was sent.
+	formOpen := m.form != nil && m.form.identifier == msg.identifier
 	if msg.err != nil {
-		if m.form != nil {
-			m.form.err = msg.err.Error()
-			m.form.render()
+		if !formOpen {
+			return m, m.showToast("Couldn't send the answer: "+msg.err.Error(), true)
 		}
+		m.form.submitting = false
+		m.form.err = msg.err.Error()
+		m.form.render()
 		return m, nil
 	}
 
@@ -541,8 +577,10 @@ func (m Model) onDecisionDone(msg decisionDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.ignored {
 		text = "This input was already answered, nothing changed"
 	}
-	m.form = nil
-	m.screen = m.returnScreen()
+	if formOpen {
+		m.form = nil
+		m.screen = m.returnScreen()
+	}
 	cmds := []tea.Cmd{m.showToast(text, false), m.loadAllPresets()}
 	if m.detail.identifier == msg.identifier {
 		cmds = append(cmds, m.loadDetail(msg.identifier, false))
@@ -665,10 +703,7 @@ func (m Model) onDetailKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if !ok || p.Run == nil || p.Run.ExecutorURL == "" {
 			return m, m.showToast("This stage has no session to open", true)
 		}
-		if err := openBrowser(p.Run.ExecutorURL); err != nil {
-			return m, m.showToast(err.Error(), true)
-		}
-		return m, nil
+		return m, m.openLink(p.Run.ExecutorURL)
 	case "p", "P":
 		pr, problem := m.detail.lonePullRequest()
 		if problem != "" {
@@ -678,10 +713,7 @@ func (m Model) onDetailKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if msg.String() == "P" {
 			target = pr.PageURL
 		}
-		if err := openBrowser(target); err != nil {
-			return m, m.showToast(err.Error(), true)
-		}
-		return m, nil
+		return m, m.openLink(target)
 	}
 	if d := m.detail.data; d != nil {
 		source := d.WorkItem.Source.URL
@@ -720,16 +752,12 @@ func (m Model) itemAction(key string, item itemRef) (model tea.Model, cmd tea.Cm
 	svc, identifier, title := m.svc, item.identifier, item.title
 	switch key {
 	case "o":
-		if err := openBrowser(svc.WorkItemURL(identifier)); err != nil {
-			return m, m.showToast(err.Error(), true), true
-		}
+		return m, m.openLink(svc.WorkItemURL(identifier)), true
 	case "s":
 		if item.sourceURL == "" {
 			return m, m.showToast("This work item has no source link", true), true
 		}
-		if err := openBrowser(item.sourceURL); err != nil {
-			return m, m.showToast(err.Error(), true), true
-		}
+		return m, m.openLink(item.sourceURL), true
 	case "i":
 		if item.state != factory.StateAwaitingInput {
 			return m, m.showToast("This work item isn't waiting for input", true), true
@@ -767,10 +795,10 @@ func (m Model) itemAction(key string, item itemRef) (model tea.Model, cmd tea.Cm
 		if !item.state.CanCancel() {
 			return m, m.showToast("This work item is already closed", true), true
 		}
-		// Copy from WorkItemActions' cancel dialog.
+		// Copy from WorkItemActions' cancel dialog, plus the title.
 		m.modal = newConfirmModal(
 			"Cancel this work item?",
-			"Its open try stops and the work item ends. This cannot be undone.",
+			fmt.Sprintf("%q: its open try stops and the work item ends. This cannot be undone.", title),
 			"Cancel work item", "Keep work item",
 			func() tea.Msg {
 				ctx, cancel := withTimeout()

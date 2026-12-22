@@ -28,10 +28,7 @@ const (
 
 // Label mirrors upperFirst(normalized_status).
 func (s PullRequestStatus) Label() string {
-	if s == "" {
-		return ""
-	}
-	return strings.ToUpper(string(s[:1])) + string(s[1:])
+	return upperFirst(string(s))
 }
 
 // PullRequest mirrors PullRequestEntitySchema.
@@ -139,7 +136,7 @@ var pullRequestFields = []string{
 // PullRequests mirrors useWorkItemPullRequests.
 func (s *Service) PullRequests(ctx context.Context, workItem string) ([]PullRequest, error) {
 	entities, _, err := s.search(ctx, PullRequestBlueprint, searchRequest{
-		Query: both(
+		Query: allOf(
 			Rule{Property: "$blueprint", Operator: "=", Value: Text(PullRequestBlueprint)},
 			RelatedTo{Operator: "relatedTo", Blueprint: WorkItemBlueprint, Value: workItem},
 		),

@@ -3,6 +3,7 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	tea "charm.land/bubbletea/v2"
@@ -10,9 +11,9 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/term"
 	"github.com/cli/browser"
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/config"
 	"github.com/port-labs/port-cli/internal/modules/factory"
-	"github.com/port-labs/port-cli/internal/modules/factory/port"
 	"github.com/port-labs/port-cli/internal/modules/factory/settings"
 	"github.com/port-labs/port-cli/internal/modules/factory/theme"
 	"github.com/port-labs/port-cli/internal/modules/factory/ui"
@@ -95,19 +96,12 @@ if they act as a user, or together with --user.`,
 }
 
 func runFactoryDashboard(cmd *cobra.Command, opts dashboardOptions) error {
-	flags := GetGlobalFlags(cmd.Context())
-	configManager := config.NewConfigManager(flags.ConfigFile)
-	cfg, err := configManager.LoadWithOverrides(flags.ClientID, flags.ClientSecret, flags.APIURL, opts.org)
-	if err != nil {
-		return fmt.Errorf("failed to load configuration: %w", err)
-	}
-	useOrg := cfg.GetOrgOrDefault(opts.org)
-	orgConfig, err := cfg.GetOrgConfig(useOrg)
+	configManager, useOrg, orgConfig, err := resolveCommandOrg(cmd, opts.org)
 	if err != nil {
 		return err
 	}
 	if orgConfig.APIURL == "" {
-		orgConfig.APIURL = "https://api.getport.io/v1"
+		orgConfig.APIURL = api.DefaultAPIURL
 	}
 
 	if opts.web {
@@ -130,23 +124,21 @@ func runFactoryDashboard(cmd *cobra.Command, opts dashboardOptions) error {
 		return err
 	}
 
-	tokens, err := port.NewTokenSource(configManager, useOrg, *orgConfig)
+	client, err := factory.NewClient(configManager, useOrg, *orgConfig)
 	if err != nil {
 		return err
 	}
 	// Report a missing login here, not inside the full-screen UI.
-	if _, err := tokens.Token(cmd.Context()); err != nil {
-		return err
-	}
-	client, err := port.NewClient(orgConfig.APIURL, tokens)
-	if err != nil {
+	if err := client.Authenticate(cmd.Context()); err != nil {
 		return err
 	}
 
 	programOpts := []tea.ProgramOption{tea.WithContext(cmd.Context())}
-	if flags.NoColor {
+	if GetGlobalFlags(cmd.Context()).NoColor {
 		programOpts = append(programOpts, tea.WithColorProfile(colorprofile.ASCII))
 	}
+	// The opener's own output would garble the screen.
+	browser.Stdout, browser.Stderr = io.Discard, io.Discard
 	model := ui.New(ui.Options{
 		Service:  factory.NewService(client),
 		AsUser:   opts.asUser,
