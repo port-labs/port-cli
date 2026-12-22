@@ -1,10 +1,12 @@
 # Factory dashboard (experimental)
 
-`port factory dashboard` is a terminal UI for Port's Software Factory. It's experimental: it may change or be removed in any release, so it needs the `--experimental-factory` flag.
+`port factory dashboard` is a terminal UI for Port's Software Factory.
+
+> **Warning:** This is an experimental feature. It may change or be removed in any release.
 
 ```bash
-port factory --experimental-factory dashboard        # or: dash
-port factory --experimental-factory dashboard --web  # open Port Factory in the browser instead
+port factory dashboard        # or: dash
+port factory dashboard --web  # open Port Factory in the browser instead
 ```
 
 | Flag | Does |

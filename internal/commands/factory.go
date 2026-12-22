@@ -20,12 +20,9 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const experimentalFactoryFlag = "experimental-factory"
+const experimentalWarning = "Warning: This is an experimental feature"
 
-var (
-	errFactoryIsExperimental = errors.New("port factory is experimental and may change or be removed: opt in with --" + experimentalFactoryFlag + ", for example `port factory --" + experimentalFactoryFlag + " dashboard`")
-	errDashboardNeedsTTY     = errors.New("the factory dashboard needs a terminal: run it in one, or use --web to open it in your browser")
-)
+var errDashboardNeedsTTY = errors.New("the factory dashboard needs a terminal: run it in one, or use --web to open it in your browser")
 
 // Replaced in tests.
 var (
@@ -40,23 +37,10 @@ func RegisterFactory(rootCmd *cobra.Command) {
 		Short: "Work with Port's Software Factory (experimental)",
 		Long: `Work with Port's Software Factory.
 
-These commands are experimental and may change or be removed in any release. Opt in with --` + experimentalFactoryFlag + `.`,
+` + experimentalWarning + `. It may change or be removed in any release.`,
 	}
-	factoryCmd.PersistentFlags().Bool(experimentalFactoryFlag, false, "Opt in to the experimental factory commands")
 	factoryCmd.AddCommand(registerFactoryDashboard())
 	rootCmd.AddCommand(factoryCmd)
-}
-
-// requireExperimentalFactory is a PreRunE, since a PersistentPreRunE would replace the root command's.
-func requireExperimentalFactory(cmd *cobra.Command, _ []string) error {
-	enabled, err := cmd.Flags().GetBool(experimentalFactoryFlag)
-	if err != nil {
-		return err
-	}
-	if !enabled {
-		return errFactoryIsExperimental
-	}
-	return nil
 }
 
 type dashboardOptions struct {
@@ -76,11 +60,12 @@ func registerFactoryDashboard() *cobra.Command {
 		Long: `Browse and act on Software Factory work items in the terminal: answer inputs, retry, take over and cancel.
 
 "My work" shows the signed-in user's work items, so log in with port auth login. Client credentials work only
-if they act as a user, or together with --user.`,
-		Example: `  port factory --experimental-factory dashboard
-  port factory --experimental-factory dash --web`,
-		Args:    cobra.NoArgs,
-		PreRunE: requireExperimentalFactory,
+if they act as a user, or together with --user.
+
+` + experimentalWarning + `. It may change or be removed in any release.`,
+		Example: `  port factory dashboard
+  port factory dash --web`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runFactoryDashboard(cmd, opts)
 		},
@@ -162,6 +147,7 @@ func openFactoryInBrowser(cmd *cobra.Command, configManager *config.ConfigManage
 		return err
 	}
 	if !GetGlobalFlags(cmd.Context()).Quiet {
+		fmt.Fprintln(cmd.ErrOrStderr(), experimentalWarning)
 		fmt.Fprintf(cmd.ErrOrStderr(), "Opening %s in your browser\n", target)
 	}
 	if err := openInBrowser(target); err != nil {

@@ -51,7 +51,7 @@ code takes colors from the active `theme.Palette` by role. A new role needs a va
   is gone.
 
   ```bash
-  tmux new-session -d -s t -x 120 -y 40 './bin/port factory --experimental-factory dashboard'
+  tmux new-session -d -s t -x 120 -y 40 './bin/port factory dashboard'
   tmux send-keys -t t <keys>
   tmux capture-pane -t t -p
   ```

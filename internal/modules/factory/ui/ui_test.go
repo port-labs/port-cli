@@ -251,3 +251,19 @@ func TestOpenLinkReportsFailures(t *testing.T) {
 		t.Errorf("opened %v, toast %q: want the browser error", opened, got)
 	}
 }
+
+func TestTheHeaderAlwaysSaysExperimental(t *testing.T) {
+	m, _ := newTestModel(t)
+	m.org = "An organization with quite a long name"
+	m.me = factory.User{Identifier: "dev@acme.io", Title: "Demo Dev"}
+	for _, width := range []int{40, 80, 130} {
+		m.width = width
+		lines := strings.Split(ansi.Strip(m.header()), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[1], "Experimental") {
+			t.Fatalf("width %d: header = %q, want two lines with the label on the second", width, lines)
+		}
+		if got := ansi.StringWidth(lines[1]); got != width {
+			t.Errorf("width %d: the rule is %d wide", width, got)
+		}
+	}
+}

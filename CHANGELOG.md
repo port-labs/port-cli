@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Experimental: `port factory --experimental-factory dashboard` (or `dash`) browses Software Factory work items in the terminal and answers their inputs, retries, takes over and cancels them. `--web` opens Port Factory in the browser instead, `--user` shows another user's work, and `--theme` picks a color theme; it also takes `--org`. The `factory` commands fail without `--experimental-factory` and may change or be removed in any release. See [docs/factory.md](docs/factory.md).
+- Experimental: `port factory dashboard` (or `dash`) browses Software Factory work items in the terminal and answers their inputs, retries, takes over and cancels them. `--web` opens Port Factory in the browser instead, `--user` shows another user's work, and `--theme` picks a color theme; it also takes `--org`. The `factory` commands may change or be removed in any release. See [docs/factory.md](docs/factory.md).
 
 ## 0.6.0
 

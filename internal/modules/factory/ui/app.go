@@ -944,7 +944,10 @@ func (m Model) header() string {
 
 	gap := max(m.width-lipgloss.Width(left)-lipgloss.Width(right), 1)
 	line := left + strings.Repeat(" ", gap) + right
-	return fit(line, m.width) + "\n" + styleMuted.Render(strings.Repeat("─", m.width))
+	// On the rule rather than the line above, which a narrow terminal cuts off.
+	rule := styleMuted.Render("── ") + lipgloss.NewStyle().Foreground(colorAwaiting).Render("Experimental") + " "
+	rule += styleMuted.Render(strings.Repeat("─", max(m.width-lipgloss.Width(rule), 0)))
+	return fit(line, m.width) + "\n" + fit(rule, m.width)
 }
 
 func (m Model) footer(help string) string {

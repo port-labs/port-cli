@@ -52,8 +52,9 @@ func runFactory(t *testing.T, openErr error, args ...string) factoryRun {
 
 	var stderr bytes.Buffer
 	root := &cobra.Command{Use: "port", SilenceUsage: true, SilenceErrors: true}
+	quiet := root.PersistentFlags().Bool("quiet", false, "")
 	root.PersistentPreRun = func(cmd *cobra.Command, _ []string) {
-		cmd.SetContext(WithGlobalFlags(cmd.Context(), GlobalFlags{ConfigFile: configPath}))
+		cmd.SetContext(WithGlobalFlags(cmd.Context(), GlobalFlags{ConfigFile: configPath, Quiet: *quiet}))
 	}
 	root.SetOut(&bytes.Buffer{})
 	root.SetErr(&stderr)
@@ -64,19 +65,18 @@ func runFactory(t *testing.T, openErr error, args ...string) factoryRun {
 	return run
 }
 
-func TestFactoryDashboardNeedsTheExperimentalFlag(t *testing.T) {
-	for _, args := range [][]string{
-		{"dashboard"},
-		{"dash", "--web"},
-		{"--experimental-factory=false", "dashboard", "--web"},
-	} {
-		run := runFactory(t, nil, args...)
-		if !errors.Is(run.err, errFactoryIsExperimental) {
-			t.Errorf("%v: err = %v, want the experimental error", args, run.err)
-		}
-		if len(run.opened) != 0 {
-			t.Errorf("%v: opened %v without the flag", args, run.opened)
-		}
+func TestFactoryDashboardWebWarnsThatItIsExperimental(t *testing.T) {
+	run := runFactory(t, nil, "dash", "--web")
+	if run.err != nil || !strings.HasPrefix(run.stderr, "Warning: This is an experimental feature\n") {
+		t.Errorf("err = %v, stderr = %q, want the warning first", run.err, run.stderr)
+	}
+
+	run = runFactory(t, nil, "dash", "--web", "--quiet")
+	if run.err != nil || len(run.opened) != 1 {
+		t.Errorf("--quiet: err = %v, opened %v, want one URL", run.err, run.opened)
+	}
+	if run.stderr != "" {
+		t.Errorf("--quiet: stderr = %q, want nothing", run.stderr)
 	}
 }
 
@@ -86,10 +86,9 @@ func TestFactoryDashboardWebOpensTheOrgsFactory(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"--experimental-factory", "dashboard", "--web"}, acme},
-		{[]string{"--experimental-factory", "dash", "--web"}, acme},
-		{[]string{"dash", "--web", "--experimental-factory"}, acme},
-		{[]string{"--experimental-factory", "dash", "--web", "--org", "nologin"}, "https://app.getport.io/factory"},
+		{[]string{"dashboard", "--web"}, acme},
+		{[]string{"dash", "--web"}, acme},
+		{[]string{"dash", "--web", "--org", "nologin"}, "https://app.getport.io/factory"},
 	} {
 		run := runFactory(t, nil, tt.args...)
 		if run.err != nil {
@@ -106,7 +105,7 @@ func TestFactoryDashboardWebOpensTheOrgsFactory(t *testing.T) {
 
 func TestFactoryDashboardWebReportsABrowserFailure(t *testing.T) {
 	noBrowser := errors.New("no browser")
-	if run := runFactory(t, noBrowser, "--experimental-factory", "dash", "--web"); !errors.Is(run.err, noBrowser) {
+	if run := runFactory(t, noBrowser, "dash", "--web"); !errors.Is(run.err, noBrowser) {
 		t.Errorf("err = %v, want the browser error", run.err)
 	}
 }
@@ -123,7 +122,7 @@ func TestFactoryDashboardRejectsBadUsage(t *testing.T) {
 		"no terminal":    {[]string{"dash"}, "needs a terminal"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			run := runFactory(t, nil, append([]string{"--experimental-factory"}, tt.args...)...)
+			run := runFactory(t, nil, tt.args...)
 			if run.err == nil || !strings.Contains(run.err.Error(), tt.want) {
 				t.Errorf("err = %v, want it to contain %q", run.err, tt.want)
 			}
