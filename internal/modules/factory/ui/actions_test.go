@@ -4,15 +4,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/auth"
-	"github.com/port-labs/port-cli/internal/config"
 	"github.com/port-labs/port-cli/internal/modules/factory"
 )
 
@@ -42,16 +41,9 @@ func newTestModel(t *testing.T, items ...factory.WorkItem) (Model, *fakePort) {
 	}))
 	t.Cleanup(srv.Close)
 
-	t.Setenv("PORT_NO_ENV_FILE", "1")
-	manager := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
-	if err := manager.StoreToken("acme", &auth.Token{Token: "t", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}); err != nil {
-		t.Fatalf("store token: %v", err)
-	}
-	client, err := factory.NewClient(manager, "acme", config.OrganizationConfig{APIURL: srv.URL})
-	if err != nil {
-		t.Fatalf("new client: %v", err)
-	}
-	m := New(Options{Service: factory.NewService(client)})
+	token := &auth.Token{Token: "t", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}
+	client := api.NewClient(api.ClientOpts{Token: token, APIURL: srv.URL})
+	m := New(Options{Service: factory.NewService(client, srv.URL)})
 	m.width, m.height = 120, 40
 	m.list().setPresetCount(1)
 	m.list().setItems(0, items, false, nil)

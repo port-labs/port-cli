@@ -2,10 +2,14 @@ package factory
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/port-labs/port-cli/internal/api"
 )
 
 func TestActionsSendTheirOwnRequest(t *testing.T) {
@@ -66,5 +70,28 @@ func TestStateActions(t *testing.T) {
 		if got := [3]bool{state.CanRetry(), state.CanCancel(), state.CanTakeOver()}; got != want {
 			t.Errorf("%s: retry, cancel, take over = %v, want %v", state, got, want)
 		}
+	}
+}
+
+func TestAFailedActionIsNeverRepeated(t *testing.T) {
+	for name, fail := range map[string]func(http.ResponseWriter){
+		"503":                func(w http.ResponseWriter) { http.Error(w, `{"message":"not now"}`, http.StatusServiceUnavailable) },
+		"dropped connection": func(http.ResponseWriter) { panic(http.ErrAbortHandler) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int32
+			s := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				fail(w)
+			})
+			err := s.Retry(context.Background(), "wi")
+			if err == nil || hits.Load() != 1 {
+				t.Errorf("err = %v after %d requests, want an error after one", err, hits.Load())
+			}
+			var apiErr *api.APIError
+			if name == "503" && (!errors.As(err, &apiErr) || err.Error() != "port api 503: not now") {
+				t.Errorf("err = %v, want a short API error", err)
+			}
+		})
 	}
 }

@@ -3,7 +3,6 @@ package factory
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 )
 
@@ -49,24 +48,22 @@ func TestCleanStringsWalksNestedValues(t *testing.T) {
 }
 
 func TestDoCleansResponsesAndErrors(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/fail" {
 			http.Error(w, `{"message":"bad\u001b[2J"}`, http.StatusBadRequest)
 			return
 		}
 		_, _ = w.Write([]byte(`{"title":"x\u001b]0;pwned\u0007"}`))
-	}))
-	defer srv.Close()
-	c := newTestClient(t, srv.URL)
+	})
 
 	var out struct{ Title string }
-	if err := c.Do(context.Background(), http.MethodGet, "/ok", nil, &out); err != nil {
+	if err := s.do(context.Background(), http.MethodGet, "/ok", nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	if out.Title != "x]0;pwned" {
 		t.Errorf("title = %q", out.Title)
 	}
-	if err := c.Do(context.Background(), http.MethodGet, "/fail", nil, nil); err == nil || err.Error() != "port api 400: bad[2J" {
+	if err := s.do(context.Background(), http.MethodGet, "/fail", nil, nil); err == nil || err.Error() != "port api 400: bad[2J" {
 		t.Errorf("err = %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,22 +19,35 @@ const (
 )
 
 type Service struct {
-	client *Client
+	client *api.Client
+	appURL string
 }
 
-func NewService(client *Client) *Service { return &Service{client: client} }
+func NewService(client *api.Client, apiURL string) *Service {
+	return &Service{client: client, appURL: appURL(apiURL)}
+}
+
+// do sends a request once, since repeating an action such as a retry isn't safe.
+func (s *Service) do(ctx context.Context, method, path string, body, out any) error {
+	if err := s.client.RequestOnce(ctx, api.RequestParams{Method: method, Endpoint: path, Data: body}, out); err != nil {
+		return newRequestError(err)
+	}
+	cleanStrings(out)
+	return nil
+}
+
+// appURL guesses: api.port.io -> app.port.io.
+func appURL(apiURL string) string {
+	return strings.Replace(strings.TrimSuffix(strings.TrimRight(apiURL, "/"), "/v1"), "://api.", "://app.", 1)
+}
 
 // HomeURL mirrors useClientRoutes' FACTORY.ROOT. Without an orgID, the app opens the org the browser is signed in to.
-func HomeURL(apiURL, orgID string) (string, error) {
-	apiURL, err := parseAPIURL(apiURL)
-	if err != nil {
-		return "", err
-	}
+func HomeURL(apiURL, orgID string) string {
 	app := appURL(apiURL)
 	if orgID != "" {
 		app += "/" + url.PathEscape(orgID)
 	}
-	return app + "/factory", nil
+	return app + "/factory"
 }
 
 func (s *Service) WorkItemURL(identifier string) string {
@@ -42,7 +56,7 @@ func (s *Service) WorkItemURL(identifier string) string {
 
 // entityURL mirrors generateEntityURL.
 func (s *Service) entityURL(blueprint, identifier string) string {
-	return fmt.Sprintf("%s/%sEntity?identifier=%s", appURL(s.client.apiURL), blueprint, url.QueryEscape(identifier))
+	return fmt.Sprintf("%s/%sEntity?identifier=%s", s.appURL, blueprint, url.QueryEscape(identifier))
 }
 
 type searchRequest struct {
@@ -62,7 +76,7 @@ func (s *Service) search(ctx context.Context, blueprint string, req searchReques
 	path := fmt.Sprintf("/blueprints/%s/entities/search", url.PathEscape(blueprint))
 	for page := 0; page < maxPages; page++ {
 		var resp searchResponse
-		if err := s.client.Do(ctx, http.MethodPost, path, req, &resp); err != nil {
+		if err := s.do(ctx, http.MethodPost, path, req, &resp); err != nil {
 			return nil, false, err
 		}
 		entities = append(entities, resp.Entities...)
@@ -135,7 +149,7 @@ func (s *Service) Organization(ctx context.Context) (Organization, error) {
 			} `json:"settings"`
 		} `json:"organization"`
 	}
-	if err := s.client.Do(ctx, http.MethodGet, "/organization", nil, &out); err != nil {
+	if err := s.do(ctx, http.MethodGet, "/organization", nil, &out); err != nil {
 		return Organization{}, err
 	}
 	org := Organization{ID: out.Organization.ID, Name: out.Organization.Name}
@@ -157,7 +171,7 @@ func (s *Service) Viewer(ctx context.Context, orgID string) (Viewer, error) {
 			} `json:"roles"`
 		} `json:"user"`
 	}
-	if err := s.client.Do(ctx, http.MethodGet, "/profile", nil, &out); err != nil {
+	if err := s.do(ctx, http.MethodGet, "/profile", nil, &out); err != nil {
 		return Viewer{}, err
 	}
 	v := Viewer{Email: out.User.Email, Teams: out.User.TeamsIdentifiers}
@@ -215,7 +229,7 @@ func workItemPath(identifier string, suffix string) string {
 
 func (s *Service) Detail(ctx context.Context, identifier string) (*Detail, error) {
 	var d Detail
-	if err := s.client.Do(ctx, http.MethodGet, workItemPath(identifier, ""), nil, &d); err != nil {
+	if err := s.do(ctx, http.MethodGet, workItemPath(identifier, ""), nil, &d); err != nil {
 		return nil, err
 	}
 	return &d, nil
@@ -230,15 +244,15 @@ type takeOverBody struct {
 }
 
 func (s *Service) Retry(ctx context.Context, identifier string) error {
-	return s.client.Do(ctx, http.MethodPost, workItemPath(identifier, "/retry"), retryBody{}, nil)
+	return s.do(ctx, http.MethodPost, workItemPath(identifier, "/retry"), retryBody{}, nil)
 }
 
 func (s *Service) Cancel(ctx context.Context, identifier string) error {
-	return s.client.Do(ctx, http.MethodPost, workItemPath(identifier, "/cancel"), struct{}{}, nil)
+	return s.do(ctx, http.MethodPost, workItemPath(identifier, "/cancel"), struct{}{}, nil)
 }
 
 func (s *Service) TakeOver(ctx context.Context, identifier, guidance string) error {
-	return s.client.Do(ctx, http.MethodPost, workItemPath(identifier, "/take-over"), takeOverBody{Guidance: guidance}, nil)
+	return s.do(ctx, http.MethodPost, workItemPath(identifier, "/take-over"), takeOverBody{Guidance: guidance}, nil)
 }
 
 const notesField = "notes"
@@ -249,7 +263,7 @@ func (s *Service) Decide(ctx context.Context, identifier string, input PendingIn
 		Ignored bool `json:"ignored"`
 	}
 	body := NewDecisionBody(input, button, fields)
-	if err := s.client.Do(ctx, http.MethodPost, workItemPath(identifier, "/decision"), body, &resp); err != nil {
+	if err := s.do(ctx, http.MethodPost, workItemPath(identifier, "/decision"), body, &resp); err != nil {
 		return false, decisionError(err)
 	}
 	return resp.Ignored, nil
@@ -284,6 +298,28 @@ func NewDecisionBody(input PendingInput, button string, fields map[string]string
 	}
 	return body
 }
+
+// requestError is an API client error with a text that's short and safe enough to show in the terminal.
+type requestError struct {
+	text string
+	err  error
+}
+
+func newRequestError(err error) error {
+	text := err.Error()
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		text = fmt.Sprintf("port api %d", apiErr.StatusCode)
+		if detail := cmp.Or(apiErr.Message, apiErr.Code); detail != "" {
+			text += ": " + detail
+		}
+	}
+	return &requestError{text: cleanText(text), err: err}
+}
+
+func (e *requestError) Error() string { return e.text }
+
+func (e *requestError) Unwrap() error { return e.err }
 
 // DecisionError carries the frontend's sentence-style copy, which ST1005 rejects in plain errors.
 type DecisionError struct {

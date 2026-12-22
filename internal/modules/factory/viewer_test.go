@@ -6,13 +6,18 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
+
+	"github.com/port-labs/port-cli/internal/api"
+	"github.com/port-labs/port-cli/internal/auth"
 )
 
 func newTestService(t *testing.T, handler http.HandlerFunc) *Service {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	return NewService(newTestClient(t, srv.URL))
+	token := &auth.Token{Token: "login", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}
+	return NewService(api.NewClient(api.ClientOpts{Token: token, APIURL: srv.URL}), srv.URL)
 }
 
 func TestRespondersIncludesMirrorsIsPendingInputResponder(t *testing.T) {

@@ -2,12 +2,16 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/auth"
 	"github.com/port-labs/port-cli/internal/config"
 	"github.com/spf13/cobra"
@@ -128,6 +132,78 @@ func TestFactoryDashboardRejectsBadUsage(t *testing.T) {
 			}
 			if len(run.opened) != 0 {
 				t.Errorf("opened %v", run.opened)
+			}
+		})
+	}
+}
+
+func TestFactoryClientPicksTheLoginThenClientCredentials(t *testing.T) {
+	t.Setenv("PORT_NO_ENV_FILE", "1")
+	refresh := auth.RefreshAccessToken
+	t.Cleanup(func() { auth.RefreshAccessToken = refresh })
+
+	var sent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			_, _ = w.Write([]byte(`{"accessToken":"credentials","expiresIn":3600}`))
+			return
+		}
+		sent = r.Header.Get("Authorization")
+	}))
+	defer srv.Close()
+	withCredentials := &config.OrganizationConfig{APIURL: srv.URL, ClientID: "id", ClientSecret: "secret"}
+	loginOnly := &config.OrganizationConfig{APIURL: srv.URL}
+
+	for name, tt := range map[string]struct {
+		expiresIn   time.Duration
+		refreshable bool
+		refreshErr  error
+		org         *config.OrganizationConfig
+		want        string
+		wantErr     string
+	}{
+		"the login wins over client credentials":   {expiresIn: time.Hour, org: withCredentials, want: "Bearer login"},
+		"an expiring login is renewed":             {expiresIn: time.Minute, refreshable: true, org: loginOnly, want: "Bearer renewed"},
+		"no login uses client credentials":         {org: withCredentials, want: "Bearer credentials"},
+		"an expired login uses client credentials": {expiresIn: -time.Hour, org: withCredentials, want: "Bearer credentials"},
+		"no login and no client credentials":       {org: loginOnly, wantErr: "port auth login"},
+		"an expired login without credentials":     {expiresIn: -time.Hour, org: loginOnly, wantErr: "port auth login"},
+		"a rejected login never falls back":        {expiresIn: time.Minute, refreshable: true, refreshErr: auth.ErrInvalidGrant, org: withCredentials, wantErr: "invalid_grant"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent = ""
+			manager := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+			if tt.expiresIn != 0 {
+				token := &auth.Token{Token: "login", Claims: auth.Claims{Expiry: time.Now().Add(tt.expiresIn)}}
+				if tt.refreshable {
+					token.RefreshToken, token.AuthBaseURL = "r", "https://auth.example.com"
+				}
+				if err := manager.StoreToken("acme", token); err != nil {
+					t.Fatalf("store token: %v", err)
+				}
+			}
+			auth.RefreshAccessToken = func(context.Context, string, string) (*auth.Token, error) {
+				if tt.refreshErr != nil {
+					return nil, tt.refreshErr
+				}
+				return &auth.Token{Token: "renewed", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}, nil
+			}
+
+			client, err := newFactoryClient(context.Background(), manager, "acme", tt.org)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("err = %v, want it to contain %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("newFactoryClient: %v", err)
+			}
+			if err := client.RequestOnce(context.Background(), api.RequestParams{Method: "GET", Endpoint: "/x"}, nil); err != nil {
+				t.Fatalf("request: %v", err)
+			}
+			if sent != tt.want {
+				t.Errorf("Authorization = %q, want %q", sent, tt.want)
 			}
 		})
 	}

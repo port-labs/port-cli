@@ -1,10 +1,12 @@
 package commands
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -12,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/term"
 	"github.com/cli/browser"
 	"github.com/port-labs/port-cli/internal/api"
+	"github.com/port-labs/port-cli/internal/auth"
 	"github.com/port-labs/port-cli/internal/config"
 	"github.com/port-labs/port-cli/internal/modules/factory"
 	"github.com/port-labs/port-cli/internal/modules/factory/settings"
@@ -109,12 +112,8 @@ func runFactoryDashboard(cmd *cobra.Command, opts dashboardOptions) error {
 		return err
 	}
 
-	client, err := factory.NewClient(configManager, useOrg, *orgConfig)
+	client, err := newFactoryClient(cmd.Context(), configManager, useOrg, orgConfig)
 	if err != nil {
-		return err
-	}
-	// Report a missing login here, not inside the full-screen UI.
-	if err := client.Authenticate(cmd.Context()); err != nil {
 		return err
 	}
 
@@ -125,7 +124,7 @@ func runFactoryDashboard(cmd *cobra.Command, opts dashboardOptions) error {
 	// The opener's own output would garble the screen.
 	browser.Stdout, browser.Stderr = io.Discard, io.Discard
 	model := ui.New(ui.Options{
-		Service:  factory.NewService(client),
+		Service:  factory.NewService(client, orgConfig.APIURL),
 		AsUser:   opts.asUser,
 		DarkMode: dark,
 		Theme:    palette,
@@ -136,16 +135,43 @@ func runFactoryDashboard(cmd *cobra.Command, opts dashboardOptions) error {
 	return nil
 }
 
+// newFactoryClient's client keeps renewing the login, since the dashboard can stay open longer than a token lasts.
+func newFactoryClient(ctx context.Context, configManager *config.ConfigManager, org string, orgConfig *config.OrganizationConfig) (*api.Client, error) {
+	hasCredentials := orgConfig.ClientID != "" && orgConfig.ClientSecret != ""
+	renewToken := func(ctx context.Context) (*auth.Token, error) {
+		token, err := configManager.GetOrRefreshToken(ctx, org)
+		switch {
+		case err == nil:
+			return token, nil
+		case !config.ShouldIgnoreGetOrRefreshTokenError(err):
+			return nil, err
+		case !hasCredentials:
+			return nil, fmt.Errorf("not logged in to Port, run `%s`: %w", config.CmdAuthLogin, err)
+		}
+		return nil, nil
+	}
+	// Report a missing login here, not inside the full-screen UI.
+	token, err := renewToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return api.NewClient(api.ClientOpts{
+		Token:        token,
+		RenewToken:   renewToken,
+		ClientID:     orgConfig.ClientID,
+		ClientSecret: orgConfig.ClientSecret,
+		APIURL:       orgConfig.APIURL,
+		Timeout:      30 * time.Second,
+	}), nil
+}
+
 func openFactoryInBrowser(cmd *cobra.Command, configManager *config.ConfigManager, org, apiURL string) error {
 	// The browser may be signed in to another org, so name the CLI's when its login is known.
 	orgID := ""
 	if token, err := configManager.GetToken(org); err == nil {
 		orgID = token.Claims.OrgId
 	}
-	target, err := factory.HomeURL(apiURL, orgID)
-	if err != nil {
-		return err
-	}
+	target := factory.HomeURL(apiURL, orgID)
 	if !GetGlobalFlags(cmd.Context()).Quiet {
 		fmt.Fprintln(cmd.ErrOrStderr(), experimentalWarning)
 		fmt.Fprintf(cmd.ErrOrStderr(), "Opening %s in your browser\n", target)

@@ -63,7 +63,7 @@ port-cli/
 │       │   ├── loader.go  # Data loading
 │       │   ├── importer.go # Data importing
 │       │   └── diff.go    # Diff validation
-│       ├── factory/       # Factory dashboard, see its AGENTS.md
+│       ├── factory/       # Factory dashboard
 │       └── migrate/       # Migration module
 │           └── migrate.go # Migration logic
 ├── go.mod                # Go dependencies

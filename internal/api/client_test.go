@@ -444,3 +444,53 @@ func TestClient_UserAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestClient_RenewsTokenWhenItExpires(t *testing.T) {
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			_, _ = w.Write([]byte(`{"accessToken":"credentials","expiresIn":3600}`))
+			return
+		}
+		sent = append(sent, r.Header.Get("Authorization"))
+	}))
+	defer server.Close()
+
+	token := func(value string, expiresIn time.Duration) *auth.Token {
+		return &auth.Token{Token: value, Claims: auth.Claims{Expiry: time.Now().Add(expiresIn)}}
+	}
+	renewErr := errors.New("session is dead")
+	for name, tt := range map[string]struct {
+		current *auth.Token
+		renewed *auth.Token
+		err     error
+		want    string
+		renews  int
+	}{
+		"a valid token is kept":             {token("login", time.Hour), token("renewed", time.Hour), nil, "Bearer login", 0},
+		"an expiring token is renewed once": {token("login", time.Minute), token("renewed", time.Hour), nil, "Bearer renewed", 1},
+		"no login uses client credentials":  {nil, nil, nil, "Bearer credentials", 1},
+		"a failed renewal sends no request": {token("login", time.Minute), nil, renewErr, "", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent = nil
+			renews := 0
+			client := NewClient(ClientOpts{Token: tt.current, APIURL: server.URL, RenewToken: func(context.Context) (*auth.Token, error) {
+				renews++
+				return tt.renewed, tt.err
+			}})
+			for range 2 {
+				err := client.RequestOnce(context.Background(), RequestParams{Method: "GET", Endpoint: "/x"}, nil)
+				if !errors.Is(err, tt.err) {
+					t.Fatalf("err = %v, want %v", err, tt.err)
+				}
+			}
+			if renews != tt.renews {
+				t.Errorf("renewed %d times, want %d", renews, tt.renews)
+			}
+			if tt.want == "" && len(sent) != 0 || tt.want != "" && (len(sent) != 2 || sent[0] != tt.want || sent[1] != tt.want) {
+				t.Errorf("sent %v, want %q twice, or nothing on an error", sent, tt.want)
+			}
+		})
+	}
+}

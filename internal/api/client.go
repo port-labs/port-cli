@@ -56,6 +56,7 @@ var retryableStatuses = map[int]bool{
 type Client struct {
 	httpClient *http.Client
 	tokenMgr   *TokenManager
+	renewToken func(ctx context.Context) (*auth.Token, error)
 	apiURL     string
 	timeout    time.Duration
 }
@@ -73,8 +74,9 @@ type ClientOpts struct {
 	ClientSecret string
 	APIURL       string
 	Timeout      time.Duration
-	// CheckRedirect replaces the HTTP client's redirect policy when set.
-	CheckRedirect func(req *http.Request, via []*http.Request) error
+	// RenewToken returns the token to use once the current one is about to expire, for a client that outlives its
+	// token. A nil token falls back to the client credentials.
+	RenewToken func(ctx context.Context) (*auth.Token, error)
 }
 
 // DefaultAPIURL is the API of Port's EU region.
@@ -107,18 +109,13 @@ func NewClient(opts ClientOpts) *Client {
 	}
 	return &Client{
 		httpClient: &http.Client{
-			Timeout:       timeout,
-			CheckRedirect: opts.CheckRedirect,
+			Timeout: timeout,
 		},
-		tokenMgr: tm,
-		apiURL:   apiURL,
-		timeout:  timeout,
+		tokenMgr:   tm,
+		renewToken: opts.RenewToken,
+		apiURL:     apiURL,
+		timeout:    timeout,
 	}
-}
-
-// SetToken replaces the token the client sends, such as after renewing a login.
-func (c *Client) SetToken(token *auth.Token) {
-	c.tokenMgr.SetToken(token.Token, token.Claims.Expiry)
 }
 
 // getToken gets or refreshes the authentication token.
@@ -126,6 +123,17 @@ func (c *Client) getToken(ctx context.Context) (string, error) {
 	token, err := c.tokenMgr.GetToken()
 	if err == nil && token != "" {
 		return token, nil
+	}
+
+	if c.renewToken != nil {
+		renewed, err := c.renewToken(ctx)
+		if err != nil {
+			return "", err
+		}
+		if renewed != nil {
+			c.tokenMgr.SetToken(renewed.Token, renewed.Claims.Expiry)
+			return renewed.Token, nil
+		}
 	}
 
 	// Refresh token
