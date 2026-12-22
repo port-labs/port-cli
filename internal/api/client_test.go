@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -492,5 +494,39 @@ func TestClient_RenewsTokenWhenItExpires(t *testing.T) {
 				t.Errorf("sent %v, want %q twice, or nothing on an error", sent, tt.want)
 			}
 		})
+	}
+}
+
+func TestClient_RequestOnceReportsAMalformedAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("<html>")) }))
+	defer server.Close()
+	client := NewClient(ClientOpts{APIURL: server.URL, Token: &auth.Token{Token: "t", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}})
+	var out struct{}
+	err := client.RequestOnce(context.Background(), RequestParams{Method: "GET", Endpoint: "/x"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "failed to decode response") {
+		t.Errorf("err = %v, want a decode error", err)
+	}
+}
+
+func TestClient_ConcurrentRequestsRenewTheTokenOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	var renews atomic.Int32
+	client := NewClient(ClientOpts{APIURL: server.URL, RenewToken: func(context.Context) (*auth.Token, error) {
+		renews.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return &auth.Token{Token: "t", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}, nil
+	}})
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if err := client.RequestOnce(context.Background(), RequestParams{Method: "GET", Endpoint: "/x"}, nil); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if renews.Load() != 1 {
+		t.Errorf("renewed %d times, want once", renews.Load())
 	}
 }

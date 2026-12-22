@@ -1,7 +1,5 @@
 package factory
 
-// The presets mirror buildMyWorkPage and buildFactoryWorkPage.
-
 type Node interface{ queryNode() }
 
 type Operand interface{ operand() }

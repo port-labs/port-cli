@@ -27,9 +27,17 @@ func NewService(client *api.Client, apiURL string) *Service {
 	return &Service{client: client, appURL: appURL(apiURL)}
 }
 
-// do sends a request once, since repeating an action such as a retry isn't safe.
-func (s *Service) do(ctx context.Context, method, path string, body, out any) error {
-	if err := s.client.RequestOnce(ctx, api.RequestParams{Method: method, Endpoint: path, Data: body}, out); err != nil {
+func (s *Service) read(ctx context.Context, method, path string, body, out any) error {
+	return received(s.client.RequestInto(ctx, api.RequestParams{Method: method, Endpoint: path, Data: body}, out), out)
+}
+
+// act sends a request once, since repeating an action such as a retry isn't safe.
+func (s *Service) act(ctx context.Context, path string, body, out any) error {
+	return received(s.client.RequestOnce(ctx, api.RequestParams{Method: http.MethodPost, Endpoint: path, Data: body}, out), out)
+}
+
+func received(err error, out any) error {
+	if err != nil {
 		return newRequestError(err)
 	}
 	cleanStrings(out)
@@ -41,7 +49,7 @@ func appURL(apiURL string) string {
 	return strings.Replace(strings.TrimSuffix(strings.TrimRight(apiURL, "/"), "/v1"), "://api.", "://app.", 1)
 }
 
-// HomeURL mirrors useClientRoutes' FACTORY.ROOT. Without an orgID, the app opens the org the browser is signed in to.
+// Without an orgID, the app opens the org the browser is signed in to.
 func HomeURL(apiURL, orgID string) string {
 	app := appURL(apiURL)
 	if orgID != "" {
@@ -50,11 +58,19 @@ func HomeURL(apiURL, orgID string) string {
 	return app + "/factory"
 }
 
+// WebURL allows only http(s): the opener would otherwise run a local file, app or flag.
+func WebURL(target string) (string, error) {
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("not opening %q: only http and https links open", target)
+	}
+	return u.String(), nil
+}
+
 func (s *Service) WorkItemURL(identifier string) string {
 	return s.entityURL(WorkItemBlueprint, identifier)
 }
 
-// entityURL mirrors generateEntityURL.
 func (s *Service) entityURL(blueprint, identifier string) string {
 	return fmt.Sprintf("%s/%sEntity?identifier=%s", s.appURL, blueprint, url.QueryEscape(identifier))
 }
@@ -76,7 +92,7 @@ func (s *Service) search(ctx context.Context, blueprint string, req searchReques
 	path := fmt.Sprintf("/blueprints/%s/entities/search", url.PathEscape(blueprint))
 	for page := 0; page < maxPages; page++ {
 		var resp searchResponse
-		if err := s.do(ctx, http.MethodPost, path, req, &resp); err != nil {
+		if err := s.read(ctx, http.MethodPost, path, req, &resp); err != nil {
 			return nil, false, err
 		}
 		entities = append(entities, resp.Entities...)
@@ -149,7 +165,7 @@ func (s *Service) Organization(ctx context.Context) (Organization, error) {
 			} `json:"settings"`
 		} `json:"organization"`
 	}
-	if err := s.do(ctx, http.MethodGet, "/organization", nil, &out); err != nil {
+	if err := s.read(ctx, http.MethodGet, "/organization", nil, &out); err != nil {
 		return Organization{}, err
 	}
 	org := Organization{ID: out.Organization.ID, Name: out.Organization.Name}
@@ -171,7 +187,7 @@ func (s *Service) Viewer(ctx context.Context, orgID string) (Viewer, error) {
 			} `json:"roles"`
 		} `json:"user"`
 	}
-	if err := s.do(ctx, http.MethodGet, "/profile", nil, &out); err != nil {
+	if err := s.read(ctx, http.MethodGet, "/profile", nil, &out); err != nil {
 		return Viewer{}, err
 	}
 	v := Viewer{Email: out.User.Email, Teams: out.User.TeamsIdentifiers}
@@ -229,7 +245,7 @@ func workItemPath(identifier string, suffix string) string {
 
 func (s *Service) Detail(ctx context.Context, identifier string) (*Detail, error) {
 	var d Detail
-	if err := s.do(ctx, http.MethodGet, workItemPath(identifier, ""), nil, &d); err != nil {
+	if err := s.read(ctx, http.MethodGet, workItemPath(identifier, ""), nil, &d); err != nil {
 		return nil, err
 	}
 	return &d, nil
@@ -244,15 +260,15 @@ type takeOverBody struct {
 }
 
 func (s *Service) Retry(ctx context.Context, identifier string) error {
-	return s.do(ctx, http.MethodPost, workItemPath(identifier, "/retry"), retryBody{}, nil)
+	return s.act(ctx, workItemPath(identifier, "/retry"), retryBody{}, nil)
 }
 
 func (s *Service) Cancel(ctx context.Context, identifier string) error {
-	return s.do(ctx, http.MethodPost, workItemPath(identifier, "/cancel"), struct{}{}, nil)
+	return s.act(ctx, workItemPath(identifier, "/cancel"), struct{}{}, nil)
 }
 
 func (s *Service) TakeOver(ctx context.Context, identifier, guidance string) error {
-	return s.do(ctx, http.MethodPost, workItemPath(identifier, "/take-over"), takeOverBody{Guidance: guidance}, nil)
+	return s.act(ctx, workItemPath(identifier, "/take-over"), takeOverBody{Guidance: guidance}, nil)
 }
 
 const notesField = "notes"
@@ -263,7 +279,7 @@ func (s *Service) Decide(ctx context.Context, identifier string, input PendingIn
 		Ignored bool `json:"ignored"`
 	}
 	body := NewDecisionBody(input, button, fields)
-	if err := s.do(ctx, http.MethodPost, workItemPath(identifier, "/decision"), body, &resp); err != nil {
+	if err := s.act(ctx, workItemPath(identifier, "/decision"), body, &resp); err != nil {
 		return false, decisionError(err)
 	}
 	return resp.Ignored, nil
@@ -277,7 +293,6 @@ type DecisionBody struct {
 	Fields     map[string]string `json:"fields,omitempty"`
 }
 
-// NewDecisionBody mirrors buildWorkItemDecisionBody.
 func NewDecisionBody(input PendingInput, button string, fields map[string]string) DecisionBody {
 	body := DecisionBody{Button: button, StageRun: input.StageRun, Checkpoint: input.Checkpoint}
 	for name, value := range fields {
@@ -336,7 +351,6 @@ func (e *DecisionError) Error() string {
 
 func (e *DecisionError) Unwrap() error { return e.Err }
 
-// decisionError mirrors getDecisionErrorMessage in the frontend.
 func decisionError(err error) error {
 	const defaultMessage = "Something went wrong while sending the answer. Please try again."
 	var apiErr *api.APIError

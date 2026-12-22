@@ -74,14 +74,23 @@ func (c *Client) Request(ctx context.Context, params RequestParams) (any, error)
 	return result, nil
 }
 
-// RequestOnce sends a request without retrying it, and decodes the answer into out unless out is nil or the
+// RequestInto sends a request, retrying it like Request, and decodes the answer into out unless out is nil or the
 // answer is empty.
+func (c *Client) RequestInto(ctx context.Context, params RequestParams, out any) error {
+	return c.requestInto(ctx, params, maxRetries, out)
+}
+
+// RequestOnce is RequestInto without the retries, for a request that must not reach the server twice.
 func (c *Client) RequestOnce(ctx context.Context, params RequestParams, out any) error {
+	return c.requestInto(ctx, params, 0, out)
+}
+
+func (c *Client) requestInto(ctx context.Context, params RequestParams, retries int, out any) error {
 	query := url.Values{}
 	for k, v := range params.Params {
 		query.Set(k, v)
 	}
-	resp, err := c.requestOnce(ctx, params.Method, params.Endpoint, params.Data, query)
+	resp, err := c.requestWithRetries(ctx, params.Method, params.Endpoint, params.Data, query, retries)
 	if err != nil {
 		return err
 	}

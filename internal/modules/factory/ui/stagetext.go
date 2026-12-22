@@ -85,7 +85,7 @@ func stageMeta(p factory.StagePanel) []string {
 		}
 		parts = append(parts, formatTry(t))
 		if at, ok := parseTime(run.TimeoutAt); ok && at.After(time.Now()) {
-			parts = append(parts, "Times out in "+span(time.Until(at)))
+			parts = append(parts, "Times out in "+shortDuration(time.Until(at)))
 		}
 	case factory.RunAwaitingInput:
 		c := run.PendingCheckpoint()
@@ -94,7 +94,7 @@ func stageMeta(p factory.StagePanel) []string {
 			since = c.At
 		}
 		if at, ok := parseTime(since); ok {
-			parts = append(parts, "Waiting "+span(time.Since(at)))
+			parts = append(parts, "Waiting "+shortDuration(time.Since(at)))
 		}
 		parts = append(parts, formatTry(t))
 		if p.PendingInput != nil && c != nil {
@@ -109,7 +109,7 @@ func stageMeta(p factory.StagePanel) []string {
 			start, ok1 := parseTime(run.CreatedAt)
 			end, ok2 := parseTime(run.ClosedAt)
 			if ok1 && ok2 {
-				passed += " in " + span(end.Sub(start))
+				passed += " in " + shortDuration(end.Sub(start))
 			}
 			return []string{passed}
 		}
@@ -143,7 +143,6 @@ func stageProgress(run *factory.StageRun) string {
 	return ""
 }
 
-// checkpointLabel mirrors CHECKPOINT_OUTCOME_LABELS.
 func checkpointLabel(result factory.CheckpointResult) string {
 	switch result {
 	case factory.ResultNotReached:
@@ -158,11 +157,9 @@ func checkpointLabel(result factory.CheckpointResult) string {
 
 type executorText struct {
 	name string
-	// hint mirrors getExpectedArtifactsHint.
 	hint string
 }
 
-// executors mirrors EXECUTOR_FALLBACK_NAMES.
 var executors = map[factory.Executor]executorText{
 	factory.ExecutorClaude:    {"Claude agent", "The agent hands these over when it reports."},
 	factory.ExecutorFoundry:   {"Foundry agent", "The agent hands these over when it reports."},

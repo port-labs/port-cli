@@ -86,14 +86,7 @@ func (d *detailModel) setViewer(viewer *factory.Viewer, email string) {
 }
 
 func (d *detailModel) live() bool {
-	if d.data == nil {
-		return true
-	}
-	switch d.data.WorkItem.State {
-	case factory.StateDone, factory.StateCancelled:
-		return false
-	}
-	return true
+	return d.data == nil || !d.data.WorkItem.State.Closed()
 }
 
 func (d *detailModel) wide() bool { return d.width >= wideMinWidth }
@@ -225,9 +218,6 @@ func (d *detailModel) rebuild(md *markdown, stages factory.Stages) {
 	d.vp.SetContent(strings.TrimRight(b.String(), "\n"))
 }
 
-// The stage rail mirrors VerticalRunStagesGraph.
-
-// stageMarker mirrors RunStageStatusMarker.
 func stageMarker(s factory.RunStageStatus) string {
 	switch s {
 	case factory.StageSuccess:
@@ -242,7 +232,6 @@ func stageMarker(s factory.RunStageStatus) string {
 	return lipgloss.NewStyle().Foreground(colorFaint).Render("○")
 }
 
-// tryLabel mirrors getTryLabel.
 func tryLabel(s factory.RunStage) string {
 	if s.OutOfTries {
 		return "Out of tries"
@@ -303,8 +292,6 @@ func renderRailInline(stages []factory.RunStage, selected string, width int) str
 	}
 	return lipgloss.NewStyle().Width(width).Render(strings.Join(parts, styleMuted.Render(" ─ ")))
 }
-
-// The stage panel mirrors WorkItemStagePanel.
 
 func section(title string) string { return styleSection.Render(title) + "\n" }
 
@@ -408,7 +395,7 @@ func renderPanel(data *factory.Detail, p factory.StagePanel, prs pullRequests, w
 	}
 
 	if len(p.Checkpoints) > 0 || len(p.EarlierFailures) > 0 {
-		heading := "Checks"
+		heading := "Checkpoints"
 		if n := len(p.Checkpoints); n > 0 {
 			heading += "  " + styleMuted.Render(fmt.Sprintf("%d/%d passed", factory.PassedCount(p.Checkpoints), n))
 		}
@@ -428,7 +415,6 @@ func renderPanel(data *factory.Detail, p factory.StagePanel, prs pullRequests, w
 	return b.String()
 }
 
-// renderTakenOver mirrors TakenOverNotice.
 func renderTakenOver(run *factory.StageRun, email string, width int) string {
 	isMine := run.WorkedBy != "" && run.WorkedBy == email
 	text := "Taken over by " + run.WorkedBy
@@ -500,7 +486,6 @@ func renderCheckpoint(c factory.CheckpointStatus, width int) string {
 	return b
 }
 
-// renderPullRequests mirrors WorkItemStagePullRequestsSection.
 func renderPullRequests(prs pullRequests, width int) string {
 	switch {
 	case !prs.loaded && prs.err != nil:
@@ -522,7 +507,7 @@ func renderPullRequests(prs pullRequests, width int) string {
 	return b.String()
 }
 
-// renderPullRequest mirrors WorkItemStagePullRequestCard. Only a lone pull request gets the p and P keys.
+// Only a lone pull request gets the p and P keys.
 func renderPullRequest(pr factory.PullRequest, width int, withKeys bool) string {
 	inner := max(width-2, 10)
 	title := styleBold.Render(pr.DisplayTitle())
@@ -552,7 +537,6 @@ func renderPullRequest(pr factory.PullRequest, width int, withKeys bool) string 
 	return card.Render(strings.Join(lines, "\n")) + "\n"
 }
 
-// renderArtifact mirrors WorkItemStageArtifactCard.
 func renderArtifact(a factory.StageArtifact, width int, md *markdown) string {
 	head := styleBold.Render(a.Title) + styleMuted.Render("  "+a.Type)
 	if a.State != "" && a.State != "accepted" {
@@ -612,11 +596,11 @@ func renderSide(data *factory.Detail, prs pullRequests, width int) string {
 	if w.CostUSD != nil {
 		b.WriteString(row("Cost", fmt.Sprintf("$%.2f", *w.CostUSD)))
 	}
-	if w.State != factory.StateDone && w.State != factory.StateCancelled {
+	if !w.State.Closed() {
 		b.WriteString(row("Waiting on", strings.Join(slices.Concat(w.WaitingOnUsers, w.WaitingOnTeams), ", ")))
 	}
 	if w.LeadTimeSeconds != nil {
-		b.WriteString(row("Lead time", duration(*w.LeadTimeSeconds)))
+		b.WriteString(row("Lead time", decimalDuration(*w.LeadTimeSeconds)))
 	}
 	if w.HumanInterventions != nil && *w.HumanInterventions > 0 {
 		b.WriteString(row("Interventions", fmt.Sprintf("%.0f", *w.HumanInterventions)))
@@ -631,10 +615,8 @@ func renderSide(data *factory.Detail, prs pullRequests, width int) string {
 	return b.String()
 }
 
-// maxVisiblePullRequests mirrors MAX_VISIBLE_PULL_REQUESTS.
 const maxVisiblePullRequests = 2
 
-// pullRequestLinks mirrors WorkItemDetailsPullRequests.
 func pullRequestLinks(prs pullRequests) string {
 	switch {
 	case !prs.loaded && prs.err != nil:

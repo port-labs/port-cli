@@ -55,6 +55,7 @@ func (s State) CanCancel() bool {
 	return false
 }
 
+func (s State) Closed() bool      { return s == StateDone || s == StateCancelled }
 func (s State) CanTakeOver() bool { return s == StateRunning || s == StateFailed }
 func (s State) CanRetry() bool    { return s == StateFailed }
 
@@ -186,8 +187,7 @@ type DetailWorkItem struct {
 	RequestedBy        string   `json:"requestedBy"`
 	Team               []string `json:"team"`
 	Source             struct {
-		System string `json:"system"`
-		URL    string `json:"url"`
+		URL string `json:"url"`
 	} `json:"source"`
 	CreatedAt string `json:"createdAt"`
 	ClosedAt  string `json:"closedAt"`
@@ -213,7 +213,6 @@ type Checkpoint struct {
 	Identifier string         `json:"identifier"`
 	Type       CheckpointType `json:"type"`
 	Title      string         `json:"title"`
-	RejectTo   string         `json:"rejectTo"`
 	Schema     *InputSchema   `json:"schema"` // the expected artifacts, on "schema" checkpoints
 }
 
@@ -238,7 +237,6 @@ const (
 	OutcomeTakenOver        Outcome = "taken_over"
 )
 
-// Failed mirrors FAILED_OUTCOMES.
 func (o Outcome) Failed() bool {
 	switch o {
 	case OutcomeFailed, OutcomeError, OutcomeRejected, OutcomeChangesRequested, OutcomeNeedsInfo:
@@ -305,7 +303,6 @@ type CheckpointRunResult struct {
 	By         []string         `json:"by"`
 	At         string           `json:"at"`
 	Progress   string           `json:"progress"`
-	Notes      string           `json:"notes"`
 	Responders *Responders      `json:"responders"`
 }
 
@@ -357,7 +354,6 @@ type Responders struct {
 	Roles []string `json:"roles"`
 }
 
-// Includes mirrors isPendingInputResponder.
 func (r *Responders) Includes(v Viewer) bool {
 	if r == nil {
 		return false

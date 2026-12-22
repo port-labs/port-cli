@@ -57,13 +57,13 @@ func TestDoCleansResponsesAndErrors(t *testing.T) {
 	})
 
 	var out struct{ Title string }
-	if err := s.do(context.Background(), http.MethodGet, "/ok", nil, &out); err != nil {
+	if err := s.read(context.Background(), http.MethodGet, "/ok", nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	if out.Title != "x]0;pwned" {
 		t.Errorf("title = %q", out.Title)
 	}
-	if err := s.do(context.Background(), http.MethodGet, "/fail", nil, nil); err == nil || err.Error() != "port api 400: bad[2J" {
+	if err := s.read(context.Background(), http.MethodGet, "/fail", nil, nil); err == nil || err.Error() != "port api 400: bad[2J" {
 		t.Errorf("err = %v", err)
 	}
 }

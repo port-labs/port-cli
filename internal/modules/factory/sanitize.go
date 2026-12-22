@@ -8,7 +8,7 @@ import (
 
 // Text from the API mustn't send escape sequences to the terminal.
 func cleanText(s string) string {
-	if !strings.ContainsFunc(s, isUnsafeControl) {
+	if !HasUnsafeControl(s) {
 		return s
 	}
 	return strings.Map(func(r rune) rune {
@@ -18,6 +18,8 @@ func cleanText(s string) string {
 		return r
 	}, s)
 }
+
+func HasUnsafeControl(s string) bool { return strings.ContainsFunc(s, isUnsafeControl) }
 
 func isUnsafeControl(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }
 

@@ -24,6 +24,8 @@ There are two dashboards, the same views as in the web app's Factory section. Pr
 
 ### My work
 
+The header shows it with your first name, such as "Dana's work".
+
 | Tab | Shows |
 | --- | --- |
 | **Waiting for me** | Items waiting on you or your teams that are *awaiting input* or *failed* |
@@ -37,9 +39,9 @@ There are two dashboards, the same views as in the web app's Factory section. Pr
 | **Active work** | Every item that is *queued*, *awaiting input*, *running*, or *failed* |
 | **Past work** | Every item that is *done* or *cancelled* |
 
-`enter` opens a work item. Like the web page, it has a stage rail, a panel for the selected stage (progress, tries, pull requests, artifacts, checks), and the work item details. Narrow terminals stack these.
+`enter` opens a work item. Like the web page, it has a stage rail, a panel for the selected stage (progress, tries, pull requests, artifacts, checkpoints), and the work item details. Narrow terminals stack these.
 
-Both dashboards group rows by factory line, like the web pages, with the newest update first in each line. A tab loads at most 1,000 items, and past that the newest ones can be missing. The open dashboard refreshes every 30 seconds, and again when you switch to it. An open work item refreshes every 10 seconds until it closes.
+Both dashboards group rows by factory line, like the web pages, with the newest update first in each line. A tab loads at most 1,000 items, and past that the newest ones can be missing. The open tab refreshes every 30 seconds, and again when you switch to it. An open work item refreshes every 10 seconds until it closes.
 
 ### Keys
 
@@ -63,7 +65,9 @@ Both dashboards group rows by factory line, like the web pages, with the newest 
 | | `e` | Open the stage's agent session |
 | | `p` / `P` | Open the pull request on its git provider / its page in Port, when the work item has one. With several, click a link in the stage panel |
 | | `esc`, `q` | Back |
-| Input form | `tab`, `←→`, `enter` | Move between fields and buttons, press a button |
+| Input form | `tab` `shift+tab` | Move between fields and buttons |
+| | `←→` | Pick an option or a button |
+| | `enter` | Press a button, or start a new line in a text field |
 | | `ctrl+d ctrl+u` | Scroll, even while typing in a field |
 | | `esc` | Close the form without answering |
 | Anywhere | `ctrl+c` | Quit |
@@ -101,4 +105,4 @@ pr_open = "#8be9fd"      # open pull requests
 pr_merged = "#bd93f9"    # merged pull requests
 ```
 
-Colors are `#rrggbb`, `#rgb`, or an ANSI color number (`"0"` to `"255"`) to follow your terminal's palette. `background` must be a hex color. A misspelled setting or a bad color stops the program with an error.
+Colors are `#rrggbb`, `#rgb`, or an ANSI color number (`"0"` to `"255"`) to follow your terminal's palette. `background` must be a hex color. A misspelled setting, or a bad color in the theme you use, stops the program with an error.

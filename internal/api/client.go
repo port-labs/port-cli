@@ -57,6 +57,7 @@ type Client struct {
 	httpClient *http.Client
 	tokenMgr   *TokenManager
 	renewToken func(ctx context.Context) (*auth.Token, error)
+	renewing   chan struct{} // held while a token is fetched; a channel so waiting can be cancelled
 	apiURL     string
 	timeout    time.Duration
 }
@@ -113,6 +114,7 @@ func NewClient(opts ClientOpts) *Client {
 		},
 		tokenMgr:   tm,
 		renewToken: opts.RenewToken,
+		renewing:   make(chan struct{}, 1),
 		apiURL:     apiURL,
 		timeout:    timeout,
 	}
@@ -121,6 +123,18 @@ func NewClient(opts ClientOpts) *Client {
 // getToken gets or refreshes the authentication token.
 func (c *Client) getToken(ctx context.Context) (string, error) {
 	token, err := c.tokenMgr.GetToken()
+	if err == nil && token != "" {
+		return token, nil
+	}
+
+	select {
+	case c.renewing <- struct{}{}:
+		defer func() { <-c.renewing }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	// Another request may have renewed it while this one waited.
+	token, err = c.tokenMgr.GetToken()
 	if err == nil && token != "" {
 		return token, nil
 	}

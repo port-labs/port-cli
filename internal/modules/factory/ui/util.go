@@ -2,7 +2,9 @@ package ui
 
 import (
 	"fmt"
+	"html"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +14,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/cli/browser"
+
+	"github.com/port-labs/port-cli/internal/modules/factory"
 )
 
 func fit(s string, width int) string {
@@ -54,7 +58,7 @@ func parseTime(ts string) (time.Time, bool) {
 	return t, err == nil
 }
 
-func span(d time.Duration) string {
+func shortDuration(d time.Duration) string {
 	switch {
 	case d < time.Minute:
 		return fmt.Sprintf("%ds", max(int(d.Seconds()), 0))
@@ -67,7 +71,7 @@ func span(d time.Duration) string {
 	}
 }
 
-func duration(seconds float64) string {
+func decimalDuration(seconds float64) string {
 	d := time.Duration(seconds) * time.Second
 	switch {
 	case d < time.Minute:
@@ -93,18 +97,9 @@ func shortURL(raw string) string {
 	return s
 }
 
-// Only http(s): the opener would otherwise run a local file, app or flag from work item data.
-func webURL(target string) (string, error) {
-	u, err := url.Parse(target)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("not opening %q: only http and https links open", target)
-	}
-	return u.String(), nil
-}
-
 // hyperlink makes text a terminal link, for http(s) targets only.
 func hyperlink(text, target string) string {
-	if _, err := webURL(target); err != nil {
+	if _, err := factory.WebURL(target); err != nil {
 		return styleMuted.Render(text)
 	}
 	return lipgloss.NewStyle().Foreground(colorLink).Hyperlink(target).Render(text)
@@ -117,7 +112,7 @@ type linkFailedMsg struct{ err error }
 
 // openLink opens the browser in the background, since some openers block until the browser closes.
 func (m *Model) openLink(target string) tea.Cmd {
-	link, err := webURL(target)
+	link, err := factory.WebURL(target)
 	if err != nil {
 		return m.showToast(err.Error(), true)
 	}
@@ -127,6 +122,18 @@ func (m *Model) openLink(target string) tea.Cmd {
 		}
 		return nil
 	}
+}
+
+var numericEntityRE = regexp.MustCompile(`&#(?:[xX][0-9a-fA-F]+|[0-9]+);?`)
+
+// The renderer decodes entities after the text was cleaned. Replaced, since removing one can join up another.
+func replaceControlEntities(text string) string {
+	return numericEntityRE.ReplaceAllStringFunc(text, func(entity string) string {
+		if factory.HasUnsafeControl(html.UnescapeString(entity)) {
+			return "\uFFFD"
+		}
+		return entity
+	})
 }
 
 type markdown struct {
@@ -163,7 +170,7 @@ func (m *markdown) render(text string, width int) string {
 	}
 	m.mu.Unlock()
 
-	out, err := r.Render(text)
+	out, err := r.Render(replaceControlEntities(text))
 	if err != nil {
 		return text
 	}

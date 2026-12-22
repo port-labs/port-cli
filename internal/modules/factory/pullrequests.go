@@ -16,7 +16,6 @@ type RelatedTo struct {
 
 func (RelatedTo) queryNode() {}
 
-// PullRequestStatus mirrors PullRequestNormalizedStatusSchema.
 type PullRequestStatus string
 
 const (
@@ -26,12 +25,10 @@ const (
 	PullRequestUnknown PullRequestStatus = "unknown"
 )
 
-// Label mirrors upperFirst(normalized_status).
 func (s PullRequestStatus) Label() string {
 	return upperFirst(string(s))
 }
 
-// PullRequest mirrors PullRequestEntitySchema.
 type PullRequest struct {
 	Identifier   string
 	Title        string
@@ -48,7 +45,6 @@ type PullRequest struct {
 	ChecksStatus string
 }
 
-// DisplayTitle mirrors the card's `pullRequest.title ?? url`.
 func (p PullRequest) DisplayTitle() string {
 	if p.Title != "" {
 		return p.Title
@@ -56,7 +52,6 @@ func (p PullRequest) DisplayTitle() string {
 	return p.URL
 }
 
-// Origin mirrors WorkItemStagePullRequestCard's origin line.
 func (p PullRequest) Origin() string {
 	var parts []string
 	if p.Repository != "" {
@@ -101,7 +96,6 @@ type LabelOption struct {
 
 // The web app reads these from the live blueprint; the TUI copies them from pullRequestBlueprint.
 
-// ReviewStatusLabels mirrors the _pull_request review_status labelConfig.
 var ReviewStatusLabels = map[string]LabelOption{
 	"changes_requested": {"Changes requested", "Alert", "orange"},
 	"approved":          {"Approved", "Check", "green"},
@@ -110,7 +104,6 @@ var ReviewStatusLabels = map[string]LabelOption{
 	"unknown":           {"Unknown", "Info", "darkGray"},
 }
 
-// ChecksStatusLabels mirrors the _pull_request checks_status labelConfig.
 var ChecksStatusLabels = map[string]LabelOption{
 	"success": {"Success", "Check", "green"},
 	"failure": {"Failure", "Declined", "red"},
@@ -133,7 +126,6 @@ var pullRequestFields = []string{
 	"normalized_status", "review_status", "checks_status",
 }
 
-// PullRequests mirrors useWorkItemPullRequests.
 func (s *Service) PullRequests(ctx context.Context, workItem string) ([]PullRequest, error) {
 	entities, _, err := s.search(ctx, PullRequestBlueprint, searchRequest{
 		Query: allOf(

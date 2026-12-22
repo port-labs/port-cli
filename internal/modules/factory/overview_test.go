@@ -153,3 +153,27 @@ func TestPanelArtifactsAndChecks(t *testing.T) {
 		t.Errorf("an unstarted stage has no run: %+v", other)
 	}
 }
+
+func TestTheRailAndThePanelAgreeOnOutOfTries(t *testing.T) {
+	for name, tt := range map[string]struct {
+		outcome  Outcome
+		maxTries int
+		want     bool
+	}{
+		"failed at the max":     {OutcomeFailed, 2, true},
+		"failed below the max":  {OutcomeFailed, 3, false},
+		"no max":                {OutcomeFailed, 0, false},
+		"taken over at the max": {OutcomeTakenOver, 2, false},
+	} {
+		d := &Detail{
+			WorkItem:   DetailWorkItem{Stage: "code", State: StateFailed, LatestStageRun: "wi-2"},
+			Stage:      &DetailStage{Identifier: "code", MaxTries: tt.maxTries},
+			StageOrder: []string{"code"},
+			StageRuns:  []StageRun{run("wi-2", "code", 2, RunClosed, tt.outcome, "2026-01-01T00:00:00Z")},
+		}
+		rail, panel := d.RunStages(nil)[0].OutOfTries, d.Panel("", nil).Try.OutOfTries
+		if rail != tt.want || panel != tt.want {
+			t.Errorf("%s: rail %v, panel %v, want %v", name, rail, panel, tt.want)
+		}
+	}
+}

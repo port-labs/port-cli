@@ -12,7 +12,6 @@ import (
 
 // Mirrors the frontend's WorkItemOverview widget and RunStages utils.
 
-// DefaultMaxTries mirrors DEFAULT_MAX_TRIES.
 const DefaultMaxTries = 3
 
 type StageInfo struct {
@@ -30,7 +29,6 @@ func (s Stages) Title(key string) string {
 	return key
 }
 
-// RunStageStatus mirrors FactoryRunStageStatus.
 type RunStageStatus string
 
 const (
@@ -44,7 +42,6 @@ const (
 	StageSkipped    RunStageStatus = "skipped"
 )
 
-// Label mirrors STATUS_LABELS.
 func (s RunStageStatus) Label() string {
 	switch s {
 	case StageSuccess:
@@ -66,7 +63,6 @@ func (s RunStageStatus) Label() string {
 	}
 }
 
-// Pending mirrors isPendingStatus.
 func (s RunStageStatus) Pending() bool {
 	switch s {
 	case StageNotStarted, StageCancelled, StageQueued, StageSkipped:
@@ -75,7 +71,6 @@ func (s RunStageStatus) Pending() bool {
 	return false
 }
 
-// RunStage mirrors FactoryRunStage.
 type RunStage struct {
 	Identifier string
 	Title      string
@@ -88,7 +83,6 @@ type RunStage struct {
 
 var runNumberRE = regexp.MustCompile(`-(\d+)$`)
 
-// runNumberOf mirrors runNumberOf.
 func runNumberOf(identifier string) (int, bool) {
 	m := runNumberRE.FindStringSubmatch(identifier)
 	if m == nil {
@@ -100,9 +94,12 @@ func runNumberOf(identifier string) (int, bool) {
 
 func isSuccessRun(r StageRun) bool { return r.State == RunClosed && r.Outcome == OutcomeSuccess }
 
-func (r StageRun) failed() bool { return r.State == RunClosed && r.Outcome != OutcomeSuccess }
+func (r StageRun) failed() bool { return r.State == RunClosed && r.Outcome.Failed() }
 
-// latestRunOf mirrors latestRunOf in buildRunStages.
+func (r StageRun) outOfTries(maxTries int) bool {
+	return r.failed() && maxTries > 0 && r.Try >= maxTries
+}
+
 func latestRunOf(runs []StageRun) *StageRun {
 	var latest *StageRun
 	best := -1
@@ -147,7 +144,6 @@ func (d *Detail) StageTitle(stage string, stages Stages) string {
 	return d.stageInfo(stage, stages).Title
 }
 
-// RunStages mirrors buildRunStages.
 func (d *Detail) RunStages(stages Stages) []RunStage {
 	var order []string
 	for _, id := range d.StageOrder {
@@ -203,13 +199,12 @@ func (d *Detail) RunStages(stages Stages) []RunStage {
 		if rs.Status != StageNotStarted && latest != nil {
 			rs.TryNumber = latest.Try
 		}
-		rs.OutOfTries = rs.IsCurrent && latest != nil && latest.failed() && rs.TryNumber > 0 && rs.MaxTries > 0 && rs.TryNumber >= rs.MaxTries
+		rs.OutOfTries = rs.IsCurrent && latest != nil && latest.outOfTries(rs.MaxTries)
 		out[i] = rs
 	}
 	return out
 }
 
-// CurrentRun mirrors findCurrentRun.
 func (d *Detail) CurrentRun() *StageRun {
 	for i := range d.StageRuns {
 		r := &d.StageRuns[i]
@@ -223,7 +218,6 @@ func (d *Detail) CurrentRun() *StageRun {
 	return nil
 }
 
-// LatestStageRun mirrors getLatestStageRun.
 func (d *Detail) LatestStageRun(stage string) *StageRun {
 	var latest *StageRun
 	for i := range d.StageRuns {
@@ -248,7 +242,6 @@ func (d *Detail) runsOf(stage string) []StageRun {
 	return out
 }
 
-// Try mirrors CurrentTry.
 type Try struct {
 	WorkItemState State
 	StageTitle    string
@@ -260,7 +253,6 @@ type Try struct {
 	FinishedAt    string
 }
 
-// FailedTry mirrors FailedTry.
 type FailedTry struct {
 	Identifier    string
 	Number        int
@@ -276,7 +268,6 @@ func isEarlierTryOfSameLoop(older, newer StageRun) bool {
 	return older.Try < newer.Try || (older.Try == newer.Try && older.Outcome == OutcomeNeedsInfo)
 }
 
-// FailedTries mirrors getFailedTries.
 func (d *Detail) FailedTries(stage string) []FailedTry {
 	runs := d.runsOf(stage)
 	slices.SortStableFunc(runs, func(a, b StageRun) int {
@@ -318,7 +309,6 @@ func (d *Detail) FailedTries(stage string) []FailedTry {
 	return out
 }
 
-// CheckpointStatus mirrors CheckpointStatus.
 type CheckpointStatus struct {
 	Identifier string
 	Title      string
@@ -327,7 +317,6 @@ type CheckpointStatus struct {
 	Progress   string
 }
 
-// checkpointStatuses mirrors getCheckpointStatuses.
 func checkpointStatuses(stage *DetailStage, run *StageRun) []CheckpointStatus {
 	if run == nil {
 		return nil
@@ -364,7 +353,7 @@ func checkpointStatuses(stage *DetailStage, run *StageRun) []CheckpointStatus {
 			if r.Result == ResultPending && src.typ == CheckpointEntityCondition {
 				row.Progress = r.Progress
 			}
-		} else if run.failed() {
+		} else if run.State == RunClosed && !isSuccessRun(*run) {
 			row.Result = ResultNotReached
 		}
 		if row.Title == "" {
@@ -385,7 +374,6 @@ func PassedCount(rows []CheckpointStatus) int {
 	return n
 }
 
-// ExpectedArtifact mirrors ExpectedArtifact.
 type ExpectedArtifact struct {
 	Key   string
 	Title string
@@ -399,7 +387,6 @@ type StageArtifact struct {
 
 var keySeparatorRE = regexp.MustCompile(`[_-]+`)
 
-// Humanize mirrors humanizeKey.
 func Humanize(key string) string {
 	return upperFirst(strings.TrimSpace(keySeparatorRE.ReplaceAllString(key, " ")))
 }
@@ -412,7 +399,6 @@ func upperFirst(s string) string {
 	return string(unicode.ToUpper(first)) + s[size:]
 }
 
-// expectedArtifacts mirrors getExpectedArtifacts.
 func expectedArtifacts(stage *DetailStage) []ExpectedArtifact {
 	if stage == nil {
 		return nil
@@ -444,7 +430,6 @@ func expectedArtifacts(stage *DetailStage) []ExpectedArtifact {
 	return nil
 }
 
-// StagePanel mirrors WorkItemStagePanel.
 type StagePanel struct {
 	Stage           string
 	IsCurrent       bool
@@ -466,7 +451,7 @@ func (d *Detail) Panel(stage string, stages Stages) StagePanel {
 	if stage == "" || stage == w.Stage {
 		p.Stage, p.IsCurrent = w.Stage, true
 		p.Run = d.CurrentRun()
-		p.Try = d.currentTry(p.Run)
+		p.Try = d.currentTry(p.Run, stages)
 		p.PendingInput = d.PendingInput
 	} else {
 		status := StageNotStarted
@@ -484,7 +469,7 @@ func (d *Detail) Panel(stage string, stages Stages) StagePanel {
 
 	runs := d.runsOf(p.Stage)
 	isClosed := p.Try.State == RunClosed
-	hasFailed := isClosed && p.Try.Outcome != OutcomeSuccess
+	hasFailed := isClosed && p.Try.Outcome.Failed()
 	if isClosed {
 		var total float64
 		var hasCost bool
@@ -532,29 +517,13 @@ func (d *Detail) Panel(stage string, stages Stages) StagePanel {
 	return p
 }
 
-// currentTry mirrors getCurrentTry.
-func (d *Detail) currentTry(run *StageRun) Try {
-	w := d.WorkItem
-	t := Try{WorkItemState: w.State, StageTitle: w.Stage}
-	if d.Stage != nil && d.Stage.Title != "" {
-		t.StageTitle = d.Stage.Title
-	}
-	if run == nil {
-		return t
-	}
-	t.Number, t.State = run.Try, run.State
-	t.MaxTries = run.Try
-	if d.Stage != nil && d.Stage.MaxTries > 0 {
-		t.MaxTries = d.Stage.MaxTries
-	}
-	if run.State == RunClosed {
-		t.Outcome, t.FinishedAt = run.Outcome, run.ClosedAt
-		t.OutOfTries = d.Stage != nil && run.failed() && run.Try >= t.MaxTries
-	}
+func (d *Detail) currentTry(run *StageRun, stages Stages) Try {
+	info := d.stageInfo(d.WorkItem.Stage, stages)
+	t := stageTry(d.WorkItem.State, info.Title, info.MaxTries, run)
+	t.OutOfTries = run != nil && run.outOfTries(info.MaxTries)
 	return t
 }
 
-// stageTry mirrors getStageTry.
 func stageTry(state State, title string, maxTries int, run *StageRun) Try {
 	t := Try{WorkItemState: state, StageTitle: title}
 	if run == nil {
@@ -570,17 +539,14 @@ func stageTry(state State, title string, maxTries int, run *StageRun) Try {
 	return t
 }
 
-// IsTakenOver mirrors isTakenOverRun.
 func (r *StageRun) IsTakenOver() bool {
 	return r != nil && r.State != RunClosed && r.Executor == ExecutorHuman && r.HumanInterventions != nil && *r.HumanInterventions > 0
 }
 
-// IsHeldBy mirrors isHeldByUser.
 func (r *StageRun) IsHeldBy(email string) bool {
 	return r != nil && r.State != RunClosed && r.Executor == ExecutorHuman && email != "" && r.WorkedBy == email
 }
 
-// PendingCheckpoint mirrors getPendingCheckpoint.
 func (r *StageRun) PendingCheckpoint() *CheckpointRunResult {
 	if r == nil {
 		return nil

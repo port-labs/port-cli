@@ -36,7 +36,7 @@ type listModel struct {
 func newListModel() listModel {
 	f := textinput.New()
 	f.Prompt = "/ "
-	f.Placeholder = "filter by title"
+	f.Placeholder = "filter by title or identifier"
 	return listModel{filter: f}
 }
 
@@ -140,14 +140,17 @@ func (l *listModel) setLines(lines factory.Lines) {
 	l.restoreSelection()
 }
 
-func (l *listModel) restoreSelection() {
+func (l *listModel) restoreSelection() { l.keepSelection(l.cursor) }
+
+// keepSelection selects row fallback when the selected item is no longer visible.
+func (l *listModel) keepSelection(fallback int) {
 	for i, item := range l.visible() {
 		if item.Identifier == l.selectedID {
 			l.cursor = i
 			return
 		}
 	}
-	l.selectAt(l.cursor)
+	l.selectAt(fallback)
 }
 
 func (l *listModel) switchPreset(delta int) {
@@ -173,7 +176,7 @@ func (l *listModel) startFilter() tea.Cmd {
 func (l *listModel) clearFilter() {
 	l.filter.SetValue("")
 	l.offset = 0
-	l.selectAt(0)
+	l.keepSelection(0)
 }
 
 func (l *listModel) updateFilter(msg tea.KeyPressMsg) tea.Cmd {
@@ -191,7 +194,7 @@ func (l *listModel) updateFilter(msg tea.KeyPressMsg) tea.Cmd {
 	var cmd tea.Cmd
 	l.filter, cmd = l.filter.Update(msg)
 	l.offset = 0
-	l.selectAt(0)
+	l.keepSelection(0)
 	return cmd
 }
 
@@ -277,7 +280,7 @@ func (l *listModel) view(width, height int, presets []factory.Preset, stages fac
 
 	footer := ""
 	if cur.truncated {
-		footer = styleMuted.Render(fmt.Sprintf("  Showing the first %d work items. Filter to narrow them down.", len(cur.items)))
+		footer = styleMuted.Render(fmt.Sprintf("  Only %d work items are loaded. Newer ones can be missing.", len(cur.items)))
 	} else if cur.err != nil {
 		footer = styleError.Render("  Refresh failed: " + cur.err.Error())
 	}

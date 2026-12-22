@@ -138,22 +138,25 @@ func runFactoryDashboard(cmd *cobra.Command, opts dashboardOptions) error {
 // newFactoryClient's client keeps renewing the login, since the dashboard can stay open longer than a token lasts.
 func newFactoryClient(ctx context.Context, configManager *config.ConfigManager, org string, orgConfig *config.OrganizationConfig) (*api.Client, error) {
 	hasCredentials := orgConfig.ClientID != "" && orgConfig.ClientSecret != ""
-	renewToken := func(ctx context.Context) (*auth.Token, error) {
-		token, err := configManager.GetOrRefreshToken(ctx, org)
-		switch {
-		case err == nil:
-			return token, nil
-		case !config.ShouldIgnoreGetOrRefreshTokenError(err):
-			return nil, err
-		case !hasCredentials:
-			return nil, fmt.Errorf("not logged in to Port, run `%s`: %w", config.CmdAuthLogin, err)
-		}
-		return nil, nil
-	}
 	// Report a missing login here, not inside the full-screen UI.
-	token, err := renewToken(ctx)
-	if err != nil {
+	token, err := configManager.GetOrRefreshToken(ctx, org)
+	var renewToken func(context.Context) (*auth.Token, error)
+	switch {
+	case err == nil:
+		// Never falls back to the client credentials, which would act as someone else mid-session.
+		renewToken = func(ctx context.Context) (*auth.Token, error) {
+			renewed, err := configManager.GetOrRefreshToken(ctx, org)
+			if err != nil {
+				return nil, fmt.Errorf("couldn't renew the login, run `%s` if this continues: %w", config.CmdAuthLogin, err)
+			}
+			return renewed, nil
+		}
+	case !config.ShouldIgnoreGetOrRefreshTokenError(err):
 		return nil, err
+	case !hasCredentials:
+		return nil, fmt.Errorf("not logged in to Port, run `%s`: %w", config.CmdAuthLogin, err)
+	default:
+		token = nil // an expiring login can come back along with the error
 	}
 	return api.NewClient(api.ClientOpts{
 		Token:        token,
@@ -171,7 +174,10 @@ func openFactoryInBrowser(cmd *cobra.Command, configManager *config.ConfigManage
 	if token, err := configManager.GetToken(org); err == nil {
 		orgID = token.Claims.OrgId
 	}
-	target := factory.HomeURL(apiURL, orgID)
+	target, err := factory.WebURL(factory.HomeURL(apiURL, orgID))
+	if err != nil {
+		return err
+	}
 	if !GetGlobalFlags(cmd.Context()).Quiet {
 		fmt.Fprintln(cmd.ErrOrStderr(), experimentalWarning)
 		fmt.Fprintf(cmd.ErrOrStderr(), "Opening %s in your browser\n", target)

@@ -22,8 +22,8 @@ func TestWebURLOnlyAcceptsHTTPLinks(t *testing.T) {
 		"https://":                           false,
 		"":                                   false,
 	} {
-		if _, err := webURL(target); (err == nil) != ok {
-			t.Errorf("webURL(%q) error = %v, want ok=%v", target, err, ok)
+		if _, err := factory.WebURL(target); (err == nil) != ok {
+			t.Errorf("WebURL(%q) error = %v, want ok=%v", target, err, ok)
 		}
 	}
 }
@@ -265,5 +265,21 @@ func TestTheHeaderAlwaysSaysExperimental(t *testing.T) {
 		if got := ansi.StringWidth(lines[1]); got != width {
 			t.Errorf("width %d: the rule is %d wide", width, got)
 		}
+	}
+}
+
+func TestMarkdownDropsEncodedControlCharacters(t *testing.T) {
+	md := newMarkdown(true)
+	for _, text := range []string{
+		"&#27;]52;c;aGk=&#7;", "&#x1B;]0;x", "&#27]0;x", "`&#27;]0;x`", "# &#27;]0;x", "[&#27;]0;x](https://x.io)",
+		"&#2&#27;7;]0;x", "&#4294967323;]0;x", "- &#27;]0;x",
+	} {
+		got := md.render(text, 60)
+		if strings.Contains(ansi.Strip(strings.ReplaceAll(got, "\x1b[m", "")), "\x1b") || strings.Contains(got, "\x1b]0") || strings.Contains(got, "\x1b]52") || strings.Contains(got, "\x1b\x1b") {
+			t.Errorf("%q renders a control sequence: %q", text, got)
+		}
+	}
+	if got := ansi.Strip(md.render("a &amp; b &#169;", 60)); !strings.Contains(got, "a & b ©") {
+		t.Errorf("harmless entities changed: %q", got)
 	}
 }

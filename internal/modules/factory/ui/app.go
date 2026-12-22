@@ -65,6 +65,7 @@ type Model struct {
 	checking   map[string]bool
 	lastCheck  map[string]int // checkSeq when an item was last checked
 	checkSeq   int
+	refreshed  map[string]bool // items checked since the last refresh started
 
 	detailTickSeq int // only the newest detail refresh chain keeps ticking
 
@@ -93,6 +94,7 @@ func New(opts Options) Model {
 		answerable: map[string]bool{},
 		checking:   map[string]bool{},
 		lastCheck:  map[string]int{},
+		refreshed:  map[string]bool{},
 		dashboards: []dashboard{
 			{title: "My work", list: newListModel()},
 			{title: "Factory work", presets: factory.FactoryWorkPresets(), list: newListModel()},
@@ -100,7 +102,6 @@ func New(opts Options) Model {
 	}
 }
 
-// dashboard mirrors a Factory page in the web app.
 type dashboard struct {
 	title   string
 	presets []factory.Preset
@@ -250,12 +251,31 @@ func (m *Model) loadPreset(dash, i int) tea.Cmd {
 
 // The other dashboards refresh when switched to.
 func (m *Model) loadAllPresets() tea.Cmd {
+	clear(m.refreshed)
 	presets := m.activeDashboard().presets
 	cmds := make([]tea.Cmd, len(presets))
 	for i := range presets {
 		cmds[i] = m.loadPreset(m.dash, i)
 	}
 	return tea.Batch(cmds...)
+}
+
+// The other tabs refresh when switched to.
+func (m *Model) loadActivePreset() tea.Cmd {
+	if !m.ready {
+		return nil
+	}
+	clear(m.refreshed)
+	return m.loadPreset(m.dash, m.list().active)
+}
+
+func (m *Model) switchTab(move func(*listModel)) tea.Cmd {
+	before := m.list().active
+	move(m.list())
+	if m.list().active == before {
+		return nil
+	}
+	return m.loadActivePreset()
 }
 
 func (m *Model) switchDashboard(delta int) tea.Cmd {
@@ -409,7 +429,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.ready {
 			return m, listTick()
 		}
-		return m, tea.Batch(m.loadAllPresets(), listTick())
+		return m, tea.Batch(m.loadActivePreset(), listTick())
 
 	case detailTickMsg:
 		if msg.seq != m.detailTickSeq || !m.refreshesDetail(msg.identifier) {
@@ -454,7 +474,7 @@ func (m *Model) checkPendingInputs(items []factory.WorkItem) tea.Cmd {
 	var due []string
 	for _, item := range items {
 		// Presets overlap, so the same item can arrive from several at once.
-		if item.State == factory.StateAwaitingInput && !m.checking[item.Identifier] {
+		if item.State == factory.StateAwaitingInput && !m.checking[item.Identifier] && !m.refreshed[item.Identifier] {
 			due = append(due, item.Identifier)
 		}
 	}
@@ -462,10 +482,11 @@ func (m *Model) checkPendingInputs(items []factory.WorkItem) tea.Cmd {
 	slices.SortStableFunc(due, func(a, b string) int { return cmp.Compare(m.lastCheck[a], m.lastCheck[b]) })
 
 	var cmds []tea.Cmd
-	for _, identifier := range due[:min(len(due), maxPendingChecks)] {
+	for _, identifier := range due[:min(len(due), max(maxPendingChecks-len(m.refreshed), 0))] {
 		m.checkSeq++
 		m.lastCheck[identifier] = m.checkSeq
 		m.checking[identifier] = true
+		m.refreshed[identifier] = true
 		cmds = append(cmds, m.loadDetail(identifier, true))
 	}
 	return tea.Batch(cmds...)
@@ -533,7 +554,6 @@ func (m Model) viewerEmail() string {
 	return m.me.Identifier
 }
 
-// openTakeOver mirrors TakeOverDialog.
 func (m *Model) openTakeOver(identifier string) tea.Cmd {
 	d := m.details[identifier]
 	if !d.WorkItem.State.CanTakeOver() {
@@ -644,15 +664,15 @@ func (m Model) onListKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "/":
 		return m, m.list().startFilter()
 	case "tab", "right", "l":
-		m.list().switchPreset(1)
+		return m, m.switchTab(func(l *listModel) { l.switchPreset(1) })
 	case "shift+tab", "left", "h":
-		m.list().switchPreset(-1)
+		return m, m.switchTab(func(l *listModel) { l.switchPreset(-1) })
 	case "d":
 		return m, m.switchDashboard(1)
 	case "D":
 		return m, m.switchDashboard(-1)
 	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		m.list().selectPreset(int(msg.String()[0] - '1'))
+		return m, m.switchTab(func(l *listModel) { l.selectPreset(int(msg.String()[0] - '1')) })
 	case "up", "k":
 		m.list().move(-1)
 	case "down", "j":

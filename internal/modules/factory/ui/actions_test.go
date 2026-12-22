@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -295,6 +296,7 @@ func TestEveryPendingInputGetsChecked(t *testing.T) {
 	}
 	checks := map[string]int{}
 	for range 6 {
+		clear(m.refreshed) // a new refresh
 		m.checkPendingInputs(items)
 		if len(m.checking) != maxPendingChecks {
 			t.Fatalf("checking %d items at once, want %d", len(m.checking), maxPendingChecks)
@@ -302,6 +304,9 @@ func TestEveryPendingInputGetsChecked(t *testing.T) {
 		for id := range m.checking {
 			checks[id]++
 			delete(m.checking, id)
+		}
+		if m.checkPendingInputs(items); len(m.checking) != 0 {
+			t.Fatalf("an overlapping tab checks %d more items in the same refresh", len(m.checking))
 		}
 	}
 	for _, item := range items {
@@ -333,5 +338,107 @@ func TestDetailLinksOnlyOpenHTTP(t *testing.T) {
 		if !strings.Contains(got, osc8) {
 			t.Errorf("%s: an https URL isn't a terminal link: %q", name, got)
 		}
+	}
+}
+
+func TestActionsFromTheItemPageNameThatItem(t *testing.T) {
+	m, fake := newTestModel(t, workItem("a", factory.StateFailed), workItem("b", factory.StateFailed))
+	m, _ = press(m, 'j')
+	m, _ = press(m, tea.KeyEnter)
+	detail := &factory.Detail{WorkItem: factory.DetailWorkItem{Identifier: "b", Title: "Title b", State: factory.StateFailed}}
+	m, _ = update(m, detailLoadedMsg{identifier: "b", detail: detail})
+	if m.screen != screenDetail {
+		t.Fatal("the item page isn't open")
+	}
+	for key, want := range map[rune]string{'r': `b/retry {"do_it_myself":false}`, 'c': `b/cancel {}`} {
+		fake.actions = nil
+		asked, _ := press(m, key)
+		_, cmd := press(asked, 'y')
+		if cmd == nil {
+			t.Fatalf("%c: nothing sent", key)
+		}
+		cmd()
+		if len(fake.actions) != 1 || fake.actions[0] != want {
+			t.Errorf("%c: sent %v, want %s", key, fake.actions, want)
+		}
+	}
+}
+
+func TestInputFormSendsTheChosenOption(t *testing.T) {
+	for name, tt := range map[string]struct {
+		def  string
+		keys []rune
+		want string // "" means the form refuses to send
+	}{
+		"the default":       {`"m"`, nil, "m"},
+		"a changed choice":  {`"m"`, []rune{tea.KeyRight}, "l"},
+		"back from default": {`"m"`, []rune{tea.KeyLeft}, "s"},
+		"nothing chosen":    {``, nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, fake := newTestModel(t)
+			m.form = newFormModel(m.svc, "a", "a", factory.PendingInput{StageRun: "a-1", Checkpoint: "size", Schema: factory.InputSchema{
+				Properties: map[string]factory.InputProperty{"size": {
+					Type: "string", Default: []byte(tt.def), Enum: []json.RawMessage{[]byte(`"s"`), []byte(`"m"`), []byte(`"l"`)},
+				}},
+				Required: []string{"size"},
+				Buttons:  []factory.InputButton{{Identifier: "ok"}},
+			}}, m.md)
+			m.form.resize(m.width, m.bodyHeight(), m.md)
+			m.form.init()
+			m.screen = screenForm
+			for _, key := range tt.keys {
+				m, _ = press(m, key)
+			}
+			m, _ = press(m, tea.KeyTab)
+			m, cmd := press(m, tea.KeyEnter)
+			if tt.want == "" {
+				if cmd != nil || !strings.Contains(m.form.err, "required") {
+					t.Errorf("sent without a choice, or no error: %q", m.form.err)
+				}
+				return
+			}
+			if cmd == nil {
+				t.Fatalf("nothing sent: %q", m.form.err)
+			}
+			cmd()
+			want := `a/decision {"button":"ok","stage_run":"a-1","checkpoint":"size","fields":{"size":"` + tt.want + `"}}`
+			if len(fake.actions) != 1 || fake.actions[0] != want {
+				t.Errorf("sent %v, want %s", fake.actions, want)
+			}
+		})
+	}
+}
+
+func TestFilteringKeepsTheCursorOnAVisibleItem(t *testing.T) {
+	m, _ := newTestModel(t, workItem("a1", factory.StateRunning), workItem("b1", factory.StateRunning))
+	m, _ = press(m, 'j')
+	m, _ = press(m, '/')
+	if m, _ = press(m, '1'); selectedID(m) != "b1" {
+		t.Errorf("while filtering: %q, want b1", selectedID(m))
+	}
+	if m, _ = press(m, tea.KeyEscape); selectedID(m) != "b1" {
+		t.Errorf("after clearing the filter: %q, want b1", selectedID(m))
+	}
+}
+
+func TestARefreshLoadsOnlyTheOpenTab(t *testing.T) {
+	m, _ := newTestModel(t)
+	next, _ := update(m, userLoadedMsg{user: factory.User{Identifier: "me"}})
+	m = next
+	m.inFlight = 0
+	if m, _ = update(m, listTickMsg{}); m.inFlight != 1 {
+		t.Errorf("a tick loads %d tabs, want 1", m.inFlight)
+	}
+	m.inFlight = 0
+	m, cmd := press(m, tea.KeyTab)
+	if cmd == nil || m.inFlight != 1 {
+		t.Fatalf("switching tabs loads %d tabs, want 1", m.inFlight)
+	}
+	if msg, ok := cmd().(itemsLoadedMsg); !ok || msg.preset != 1 {
+		t.Errorf("loaded %+v, want the opened tab", msg)
+	}
+	if _, cmd := press(m, '2'); cmd != nil {
+		t.Error("choosing the open tab again loads it")
 	}
 }

@@ -95,3 +95,40 @@ func TestAFailedActionIsNeverRepeated(t *testing.T) {
 		})
 	}
 }
+
+func TestReadsAreRetried(t *testing.T) {
+	var hits atomic.Int32
+	s := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, `{"entities":[{"identifier":"me"}]}`)
+	})
+	if user, err := s.CurrentUser(context.Background()); err != nil || user.Identifier != "me" || hits.Load() != 2 {
+		t.Errorf("user = %+v, err = %v after %d requests", user, err, hits.Load())
+	}
+}
+
+func TestListWorkItemsPutsTheNewestFirst(t *testing.T) {
+	s := newTestService(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"entities":[
+			{"identifier":"old","updatedAt":"2026-01-01T00:00:00Z"},
+			{"identifier":"new","updatedAt":"2026-01-03T00:00:00Z"},
+			{"identifier":"mid","updatedAt":"2026-01-02T00:00:00Z"}]}`)
+	})
+	items, truncated, err := s.ListWorkItems(context.Background(), Preset{})
+	if err != nil || truncated || len(items) != 3 {
+		t.Fatalf("items = %+v, truncated = %v, err = %v", items, truncated, err)
+	}
+	if items[0].Identifier != "new" || items[1].Identifier != "mid" || items[2].Identifier != "old" {
+		t.Errorf("order = %+v", items)
+	}
+}
+
+func TestAnUnknownUserIsAnError(t *testing.T) {
+	s := newTestService(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"entities":[]}`) })
+	if _, err := s.User(context.Background(), "a@b.io"); err == nil || !strings.Contains(err.Error(), `no Port user "a@b.io"`) {
+		t.Errorf("err = %v", err)
+	}
+}

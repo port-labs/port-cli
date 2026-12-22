@@ -208,3 +208,49 @@ func TestFactoryClientPicksTheLoginThenClientCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestFactoryClientKeepsTheLoginsIdentity(t *testing.T) {
+	t.Setenv("PORT_NO_ENV_FILE", "1")
+	refresh := auth.RefreshAccessToken
+	t.Cleanup(func() { auth.RefreshAccessToken = refresh })
+	calls := 0
+	auth.RefreshAccessToken = func(context.Context, string, string) (*auth.Token, error) {
+		if calls++; calls > 1 {
+			return nil, errors.New("auth0 is down")
+		}
+		// Already due for renewal, so the first request renews it again.
+		return &auth.Token{Token: "login", RefreshToken: "r", AuthBaseURL: "https://auth.example.com", Claims: auth.Claims{Expiry: time.Now().Add(time.Minute)}}, nil
+	}
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(`{"accessToken":"credentials","expiresIn":3600}`))
+	}))
+	defer srv.Close()
+
+	manager := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	expiring := &auth.Token{Token: "old", RefreshToken: "r", AuthBaseURL: "https://auth.example.com", Claims: auth.Claims{Expiry: time.Now().Add(time.Minute)}}
+	if err := manager.StoreToken("acme", expiring); err != nil {
+		t.Fatal(err)
+	}
+	client, err := newFactoryClient(context.Background(), manager, "acme", &config.OrganizationConfig{APIURL: srv.URL, ClientID: "id", ClientSecret: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.RequestOnce(context.Background(), api.RequestParams{Method: "GET", Endpoint: "/x"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "auth0 is down") || requests != 0 {
+		t.Errorf("err = %v after %d requests, want the renewal error and nothing sent", err, requests)
+	}
+}
+
+func TestFactoryDashboardWebOnlyOpensHTTP(t *testing.T) {
+	var cmd cobra.Command
+	cmd.SetContext(WithGlobalFlags(context.Background(), GlobalFlags{Quiet: true}))
+	original := openInBrowser
+	t.Cleanup(func() { openInBrowser = original })
+	openInBrowser = func(url string) error { t.Errorf("opened %s", url); return nil }
+	manager := config.NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := openFactoryInBrowser(&cmd, manager, "acme", "file:///tmp/x"); err == nil {
+		t.Error("want an error for a file URL")
+	}
+}

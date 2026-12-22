@@ -57,7 +57,6 @@ func setTheme(p theme.Palette) {
 	styleAction = lipgloss.NewStyle().Bold(true)
 }
 
-// chip mirrors Port's Label component.
 func chip(h theme.Hue, text string) string {
 	st := lipgloss.NewStyle().Padding(0, 1).Foreground(h.LabelFG)
 	if h.LabelBG != nil {
@@ -70,7 +69,6 @@ func chip(h theme.Hue, text string) string {
 
 func styleActiveTab(s string) string { return chip(pal.Tab, styleBold.Render(s)) }
 
-// stateLook mirrors the _factory_work_item state enum colors.
 func stateLook(s factory.State) (icon string, hue theme.Hue) {
 	switch s {
 	case factory.StateRunning:
@@ -88,7 +86,6 @@ func stateLook(s factory.State) (icon string, hue theme.Hue) {
 	}
 }
 
-// outcomeHue mirrors the _factory_stage_run outcome enum colors.
 func outcomeHue(outcome factory.Outcome) theme.Hue {
 	switch outcome {
 	case factory.OutcomeSuccess:
@@ -128,7 +125,6 @@ var labelIcons = map[string]string{
 	"Check": "✓", "Declined": "✕", "Alert": "!", "Waiting": "◷", "InProgress": "●", "Minus": "–", "Info": "i",
 }
 
-// labelChip mirrors LabelValueChip.
 func labelChip(o factory.LabelOption) string {
 	text := o.Label
 	if icon := labelIcons[o.Icon]; icon != "" {
@@ -137,7 +133,6 @@ func labelChip(o factory.LabelOption) string {
 	return chip(enumHue(o.Color), text)
 }
 
-// pullRequestStatusChip mirrors PULL_REQUEST_STATUS_COLORS and PULL_REQUEST_STATUS_ICONS.
 func pullRequestStatusChip(s factory.PullRequestStatus) string {
 	switch s {
 	case factory.PullRequestOpen:
@@ -155,13 +150,11 @@ func stateText(s factory.State) string {
 	return lipgloss.NewStyle().Foreground(hue.FG).Render(icon + " " + s.Label())
 }
 
-// stateBadge mirrors WorkItemStateChip.
 func stateBadge(s factory.State) string {
 	icon, hue := stateLook(s)
 	return chip(hue, icon+" "+s.Label())
 }
 
-// buttonStyle mirrors Anchor's button variants.
 func buttonStyle(variant factory.ButtonVariant, focused bool) lipgloss.Style {
 	c := pal.Button
 	switch variant {

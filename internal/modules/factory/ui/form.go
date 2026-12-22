@@ -77,7 +77,6 @@ type formModel struct {
 	focusLine  int
 }
 
-// buttonOrder mirrors sortPendingInputButtons.
 var buttonOrder = map[factory.ButtonVariant]int{factory.ButtonSecondary: 0, factory.ButtonDanger: 1, factory.ButtonPrimary: 2}
 
 func newFormModel(svc *factory.Service, identifier, itemTitle string, input factory.PendingInput, md *markdown) *formModel {
