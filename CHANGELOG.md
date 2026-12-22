@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - Experimental: `port factory dashboard` (or `dash`) browses Software Factory work items in the terminal and answers their inputs, retries, takes over and cancels them. `--web` opens Port Factory in the browser instead, `--user` shows another user's work, and `--theme` picks a color theme; it also takes `--org`. The `factory` commands may change or be removed in any release. See [docs/factory.md](docs/factory.md).
 
+### Changed
+
+- The default API URL is now `https://api.port.io/v1` instead of `https://api.getport.io/v1`, and `port auth login` signs in at `auth.port.io` for it. A URL that is already set in the config file, `PORT_API_URL` or `--api-url` is still used as is. If your network only allows `api.getport.io`, allow the new hosts or set the old URL.
+
 ## 0.6.0
 
 ### Added

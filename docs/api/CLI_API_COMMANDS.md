@@ -587,7 +587,7 @@ port api blueprints list \
   --config /path/to/config.yaml \
   --client-id my-client-id \
   --client-secret my-secret \
-  --api-url https://api.getport.io/v1
+  --api-url https://api.port.io/v1
 ```
 
 ## Configuration

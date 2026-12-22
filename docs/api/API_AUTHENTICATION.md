@@ -14,7 +14,7 @@ This endpoint is used to obtain an access token using client credentials. It req
 #### Request Example
 
 ```bash
-curl -X POST https://api.getport.io/v1/auth/access_token \
+curl -X POST https://api.port.io/v1/auth/access_token \
   -H "Content-Type: application/json" \
   -d '{
     "clientId": "your-client-id",

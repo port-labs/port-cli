@@ -78,7 +78,7 @@ type ClientOpts struct {
 }
 
 // DefaultAPIURL is the API of Port's EU region.
-const DefaultAPIURL = "https://api.getport.io/v1"
+const DefaultAPIURL = "https://api.port.io/v1"
 
 // NewClient creates a new Port API client.
 func NewClient(opts ClientOpts) *Client {

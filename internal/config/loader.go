@@ -9,6 +9,8 @@ import (
 
 	"github.com/joho/godotenv"
 	"gopkg.in/yaml.v3"
+
+	"github.com/port-labs/port-cli/internal/api"
 )
 
 // ConfigManager manages configuration loading with precedence: CLI flags > env vars > config file.
@@ -209,7 +211,7 @@ func (cm *ConfigManager) resolveOrgConfig(cfg *Config, clientID, clientSecret, a
 			if exists {
 				overrideConfig.APIURL = existingOrg.APIURL
 			} else {
-				overrideConfig.APIURL = "https://api.getport.io/v1"
+				overrideConfig.APIURL = api.DefaultAPIURL
 			}
 		}
 
@@ -262,7 +264,7 @@ func (cm *ConfigManager) LoadWithOverrides(clientID, clientSecret, apiURL, orgNa
 			if exists {
 				overrideConfig.APIURL = existingOrg.APIURL
 			} else {
-				overrideConfig.APIURL = "https://api.getport.io/v1"
+				overrideConfig.APIURL = api.DefaultAPIURL
 			}
 		}
 
@@ -351,7 +353,7 @@ func (cm *ConfigManager) loadFromEnv(cfg *Config) {
 	clientSecret := os.Getenv("PORT_CLIENT_SECRET")
 	apiURL := os.Getenv("PORT_API_URL")
 	if apiURL == "" {
-		apiURL = "https://api.getport.io/v1"
+		apiURL = api.DefaultAPIURL
 	}
 
 	if clientID != "" && clientSecret != "" {
@@ -387,12 +389,12 @@ func (cm *ConfigManager) CreateDefaultConfig() error {
 			"production": {
 				ClientID:     "your-client-id",
 				ClientSecret: "your-client-secret",
-				APIURL:       "https://api.getport.io/v1",
+				APIURL:       api.DefaultAPIURL,
 			},
 			"staging": {
 				ClientID:     "your-staging-client-id",
 				ClientSecret: "your-staging-client-secret",
-				APIURL:       "https://api.getport.io/v1",
+				APIURL:       api.DefaultAPIURL,
 			},
 		},
 		Backend: BackendConfig{

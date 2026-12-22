@@ -61,8 +61,8 @@ func TestNewClient(t *testing.T) {
 func TestNewClient_DefaultURL(t *testing.T) {
 	client := NewClient(ClientOpts{ClientID: "test-id", ClientSecret: "test-secret", APIURL: "", Timeout: 0})
 
-	if client.apiURL != "https://api.getport.io/v1" {
-		t.Errorf("Expected default apiURL 'https://api.getport.io/v1', got '%s'", client.apiURL)
+	if client.apiURL != "https://api.port.io/v1" {
+		t.Errorf("Expected default apiURL 'https://api.port.io/v1', got '%s'", client.apiURL)
 	}
 }
 

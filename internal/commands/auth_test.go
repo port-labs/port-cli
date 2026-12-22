@@ -1,8 +1,11 @@
 package commands
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/auth"
 	"github.com/spf13/cobra"
 )
@@ -172,5 +175,25 @@ func TestRefreshStatusLinesExpiredLegacyToken(t *testing.T) {
 	}
 	if lines[1] != "Action: run 'port auth login' to renew the token" {
 		t.Fatalf("unexpected second line: %q", lines[1])
+	}
+}
+
+func TestLoginBaseURL(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for apiURL, want := range map[string]string{
+		api.DefaultAPIURL:              "https://auth.port.io",
+		"https://api.getport.io/v1":    "https://auth.getport.io",
+		"https://api.us.getport.io/v1": "https://auth.us.getport.io",
+		"http://localhost:3000/v1":     "https://auth.staging.getport.io",
+	} {
+		got := loginBaseURL(apiURL)
+		if got != want {
+			t.Errorf("loginBaseURL(%q) = %q, want %q", apiURL, got, want)
+		}
+		// A login host without a client ID fails before the request is sent.
+		if _, err := auth.RefreshAccessToken(canceled, got, "refresh"); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: err = %v, want a known login host", got, err)
+		}
 	}
 }

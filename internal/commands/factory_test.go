@@ -88,7 +88,7 @@ func TestFactoryDashboardWebOpensTheOrgsFactory(t *testing.T) {
 	}{
 		{[]string{"dashboard", "--web"}, acme},
 		{[]string{"dash", "--web"}, acme},
-		{[]string{"dash", "--web", "--org", "nologin"}, "https://app.getport.io/factory"},
+		{[]string{"dash", "--web", "--org", "nologin"}, "https://app.port.io/factory"},
 	} {
 		run := runFactory(t, nil, tt.args...)
 		if run.err != nil {

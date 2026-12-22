@@ -8,6 +8,7 @@ import (
 
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/auth"
 	"github.com/port-labs/port-cli/internal/config"
 	"github.com/port-labs/port-cli/internal/styles"
@@ -48,6 +49,14 @@ func registerLogin() *cobra.Command {
 	return cmd
 }
 
+// loginBaseURL returns the login host that belongs to an API URL: api.port.io -> auth.port.io.
+func loginBaseURL(apiURL string) string {
+	if strings.Contains(apiURL, "stg-01") || strings.Contains(apiURL, "localhost") {
+		return "https://auth.staging.getport.io"
+	}
+	return strings.TrimSuffix(strings.Replace(apiURL, "api", "auth", 1), "/v1")
+}
+
 func runLogin(cmd *cobra.Command, org string, withToken bool) error {
 	ctx := cmd.Context()
 	flags := GetGlobalFlags(cmd.Context())
@@ -85,7 +94,7 @@ func runLogin(cmd *cobra.Command, org string, withToken bool) error {
 		lipgloss.Printf("%s No org provided or configured as default\n", styles.QuestionMark)
 	}
 
-	apiUrl := "https://api.getport.io/v1"
+	apiUrl := api.DefaultAPIURL
 	if flags.APIURL == "" && (orgConfig == nil || orgConfig.APIURL == "") {
 		form := huh.NewForm(
 			huh.NewGroup(
@@ -110,14 +119,9 @@ func runLogin(cmd *cobra.Command, org string, withToken bool) error {
 		apiUrl = flags.APIURL
 	}
 
-	baseUrl := strings.Replace(apiUrl, "api", "auth", 1)
-	if strings.Contains(apiUrl, "stg-01") || strings.Contains(apiUrl, "localhost") {
-		baseUrl = "https://auth.staging.getport.io"
-	}
-
 	token, err := auth.TokenFromOAuth(ctx, auth.LoginOpts{
 		Org:     useOrg,
-		BaseURL: strings.TrimSuffix(baseUrl, "/v1"),
+		BaseURL: loginBaseURL(apiUrl),
 		APIURL:  strings.TrimSuffix(apiUrl, "/v1"),
 	})
 	if err != nil && errors.Is(err, auth.ErrInterrupted) {

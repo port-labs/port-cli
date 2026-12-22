@@ -269,12 +269,12 @@ organizations:
   production:
     client_id: your-client-id
     client_secret: your-client-secret
-    api_url: https://api.getport.io/v1
+    api_url: https://api.port.io/v1
     
   staging:
     client_id: staging-client-id
     client_secret: staging-client-secret
-    api_url: https://api.getport.io/v1
+    api_url: https://api.port.io/v1
 ```
 
 ### Option 2: Environment Variables
@@ -283,12 +283,12 @@ organizations:
 # Base org credentials
 export PORT_CLIENT_ID="your-client-id"
 export PORT_CLIENT_SECRET="your-client-secret"
-export PORT_API_URL="https://api.getport.io/v1"
+export PORT_API_URL="https://api.port.io/v1"
 
 # Target org credentials (for import/migrate)
 export PORT_TARGET_CLIENT_ID="target-client-id"
 export PORT_TARGET_CLIENT_SECRET="target-client-secret"
-export PORT_TARGET_API_URL="https://api.getport.io/v1"
+export PORT_TARGET_API_URL="https://api.port.io/v1"
 ```
 
 ### Option 3: CLI Flags (Recommended for Scripts)
