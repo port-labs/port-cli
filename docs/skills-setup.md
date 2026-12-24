@@ -39,7 +39,7 @@ For scripts and CI, use application `client_id` / `client_secret` (same as `port
 ```sh
 export PORT_CLIENT_ID="your-client-id"
 export PORT_CLIENT_SECRET="your-client-secret"
-export PORT_API_URL="https://api.getport.io/v1"
+export PORT_API_URL="https://api.port.io/v1"
 
 # Local stack example:
 # export PORT_API_URL="http://localhost:3000/v1"

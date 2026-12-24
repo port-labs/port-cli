@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,8 +63,8 @@ func TestNewClient(t *testing.T) {
 func TestNewClient_DefaultURL(t *testing.T) {
 	client := NewClient(ClientOpts{ClientID: "test-id", ClientSecret: "test-secret", APIURL: "", Timeout: 0})
 
-	if client.apiURL != "https://api.getport.io/v1" {
-		t.Errorf("Expected default apiURL 'https://api.getport.io/v1', got '%s'", client.apiURL)
+	if client.apiURL != "https://api.port.io/v1" {
+		t.Errorf("Expected default apiURL 'https://api.port.io/v1', got '%s'", client.apiURL)
 	}
 }
 
@@ -442,5 +444,89 @@ func TestClient_UserAgent(t *testing.T) {
 		if c.ua != wantUA {
 			t.Errorf("request to %s: User-Agent = %q, want %q", c.path, c.ua, wantUA)
 		}
+	}
+}
+
+func TestClient_RenewsTokenWhenItExpires(t *testing.T) {
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			_, _ = w.Write([]byte(`{"accessToken":"credentials","expiresIn":3600}`))
+			return
+		}
+		sent = append(sent, r.Header.Get("Authorization"))
+	}))
+	defer server.Close()
+
+	token := func(value string, expiresIn time.Duration) *auth.Token {
+		return &auth.Token{Token: value, Claims: auth.Claims{Expiry: time.Now().Add(expiresIn)}}
+	}
+	renewErr := errors.New("session is dead")
+	for name, tt := range map[string]struct {
+		current *auth.Token
+		renewed *auth.Token
+		err     error
+		want    string
+		renews  int
+	}{
+		"a valid token is kept":             {token("login", time.Hour), token("renewed", time.Hour), nil, "Bearer login", 0},
+		"an expiring token is renewed once": {token("login", time.Minute), token("renewed", time.Hour), nil, "Bearer renewed", 1},
+		"no login uses client credentials":  {nil, nil, nil, "Bearer credentials", 1},
+		"a failed renewal sends no request": {token("login", time.Minute), nil, renewErr, "", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent = nil
+			renews := 0
+			client := NewClient(ClientOpts{Token: tt.current, APIURL: server.URL, RenewToken: func(context.Context) (*auth.Token, error) {
+				renews++
+				return tt.renewed, tt.err
+			}})
+			for range 2 {
+				err := client.RequestOnce(context.Background(), RequestParams{Method: "GET", Endpoint: "/x"}, nil)
+				if !errors.Is(err, tt.err) {
+					t.Fatalf("err = %v, want %v", err, tt.err)
+				}
+			}
+			if renews != tt.renews {
+				t.Errorf("renewed %d times, want %d", renews, tt.renews)
+			}
+			if tt.want == "" && len(sent) != 0 || tt.want != "" && (len(sent) != 2 || sent[0] != tt.want || sent[1] != tt.want) {
+				t.Errorf("sent %v, want %q twice, or nothing on an error", sent, tt.want)
+			}
+		})
+	}
+}
+
+func TestClient_RequestOnceReportsAMalformedAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("<html>")) }))
+	defer server.Close()
+	client := NewClient(ClientOpts{APIURL: server.URL, Token: &auth.Token{Token: "t", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}})
+	var out struct{}
+	err := client.RequestOnce(context.Background(), RequestParams{Method: "GET", Endpoint: "/x"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "failed to decode response") {
+		t.Errorf("err = %v, want a decode error", err)
+	}
+}
+
+func TestClient_ConcurrentRequestsRenewTheTokenOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+	var renews atomic.Int32
+	client := NewClient(ClientOpts{APIURL: server.URL, RenewToken: func(context.Context) (*auth.Token, error) {
+		renews.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return &auth.Token{Token: "t", Claims: auth.Claims{Expiry: time.Now().Add(time.Hour)}}, nil
+	}})
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			if err := client.RequestOnce(context.Background(), RequestParams{Method: "GET", Endpoint: "/x"}, nil); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if renews.Load() != 1 {
+		t.Errorf("renewed %d times, want once", renews.Load())
 	}
 }

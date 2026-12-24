@@ -48,6 +48,7 @@ port-cli/
 │   │   ├── migrate.go    # Migrate command
 │   │   ├── api.go        # API command
 │   │   ├── config.go     # Config command
+│   │   ├── factory.go    # Factory command (experimental)
 │   │   ├── version.go    # Version command
 │   │   └── context.go    # Global flags context
 │   ├── config/           # Configuration management
@@ -62,6 +63,7 @@ port-cli/
 │       │   ├── loader.go  # Data loading
 │       │   ├── importer.go # Data importing
 │       │   └── diff.go    # Diff validation
+│       ├── factory/       # Factory dashboard
 │       └── migrate/       # Migration module
 │           └── migrate.go # Migration logic
 ├── go.mod                # Go dependencies

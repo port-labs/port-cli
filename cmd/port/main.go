@@ -164,6 +164,7 @@ Credentials can be provided via:
 	commands.RegisterDocs(rootCmd)
 	commands.RegisterSkills(rootCmd)
 	commands.RegisterCache(rootCmd)
+	commands.RegisterFactory(rootCmd)
 
 	showTargetFlags := len(os.Args) > 1 && (os.Args[1] == "import" || os.Args[1] == "migrate" || os.Args[1] == "compare")
 	for _, name := range []string{"target-client-id", "target-client-secret", "target-api-url"} {

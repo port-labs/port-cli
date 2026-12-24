@@ -1,8 +1,11 @@
 package commands
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/auth"
 	"github.com/spf13/cobra"
 )
@@ -172,5 +175,28 @@ func TestRefreshStatusLinesExpiredLegacyToken(t *testing.T) {
 	}
 	if lines[1] != "Action: run 'port auth login' to renew the token" {
 		t.Fatalf("unexpected second line: %q", lines[1])
+	}
+}
+
+func TestLoginOpts(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	eu := auth.LoginOpts{Org: "acme", BaseURL: "https://auth.getport.io", APIURL: "https://api.getport.io"}
+	us := auth.LoginOpts{Org: "acme", BaseURL: "https://auth.us.getport.io", APIURL: "https://api.us.getport.io"}
+	for apiURL, want := range map[string]auth.LoginOpts{
+		api.DefaultAPIURL:              eu,
+		"https://api.getport.io/v1":    eu,
+		"https://api.us.port.io/v1":    us,
+		"https://api.us.getport.io/v1": us,
+		"http://localhost:3000/v1":     {Org: "acme", BaseURL: "https://auth.staging.getport.io", APIURL: "http://localhost:3000"},
+	} {
+		got := loginOpts("acme", apiURL)
+		if got != want {
+			t.Errorf("loginOpts(%q) = %+v, want %+v", apiURL, got, want)
+		}
+		// A login host without a client ID fails before the request is sent.
+		if _, err := auth.RefreshAccessToken(canceled, got.BaseURL, "refresh"); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: err = %v, want a known login host", got.BaseURL, err)
+		}
 	}
 }

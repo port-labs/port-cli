@@ -16,6 +16,7 @@ A modular command-line interface for Port that enables authentication, API opera
 - **Compare**: Diff two Port organizations and generate reports (text, JSON, HTML)
 - **Clear**: Bulk-delete org resources (blueprints, entities, actions, scorecards, automations, pages)
 - **Skills**: Sync AI skills from Port into your local AI coding tools (Cursor, Claude Code, Gemini CLI, OpenAI Codex, Windsurf, GitHub Copilot)
+- **Factory** (experimental): Browse and act on Software Factory work items in the terminal, see [docs/factory.md](docs/factory.md)
 
 For full documentation, see the [Port CLI docs](https://docs.port.io/context-lake/consuming-the-lake/port-cli/overview):
 

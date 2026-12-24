@@ -56,6 +56,8 @@ var retryableStatuses = map[int]bool{
 type Client struct {
 	httpClient *http.Client
 	tokenMgr   *TokenManager
+	renewToken func(ctx context.Context) (*auth.Token, error)
+	renewing   chan struct{} // held while a token is fetched; a channel so waiting can be cancelled
 	apiURL     string
 	timeout    time.Duration
 }
@@ -73,7 +75,13 @@ type ClientOpts struct {
 	ClientSecret string
 	APIURL       string
 	Timeout      time.Duration
+	// RenewToken returns the token to use once the current one is about to expire, for a client that outlives its
+	// token. A nil token falls back to the client credentials.
+	RenewToken func(ctx context.Context) (*auth.Token, error)
 }
+
+// DefaultAPIURL is the API of Port's EU region.
+const DefaultAPIURL = "https://api.port.io/v1"
 
 // NewClient creates a new Port API client.
 func NewClient(opts ClientOpts) *Client {
@@ -84,7 +92,7 @@ func NewClient(opts ClientOpts) *Client {
 	timeout := opts.Timeout
 
 	if apiURL == "" {
-		apiURL = "https://api.getport.io/v1"
+		apiURL = DefaultAPIURL
 	}
 
 	if timeout == 0 {
@@ -104,9 +112,11 @@ func NewClient(opts ClientOpts) *Client {
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
-		tokenMgr: tm,
-		apiURL:   apiURL,
-		timeout:  timeout,
+		tokenMgr:   tm,
+		renewToken: opts.RenewToken,
+		renewing:   make(chan struct{}, 1),
+		apiURL:     apiURL,
+		timeout:    timeout,
 	}
 }
 
@@ -115,6 +125,29 @@ func (c *Client) getToken(ctx context.Context) (string, error) {
 	token, err := c.tokenMgr.GetToken()
 	if err == nil && token != "" {
 		return token, nil
+	}
+
+	select {
+	case c.renewing <- struct{}{}:
+		defer func() { <-c.renewing }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	// Another request may have renewed it while this one waited.
+	token, err = c.tokenMgr.GetToken()
+	if err == nil && token != "" {
+		return token, nil
+	}
+
+	if c.renewToken != nil {
+		renewed, err := c.renewToken(ctx)
+		if err != nil {
+			return "", err
+		}
+		if renewed != nil {
+			c.tokenMgr.SetToken(renewed.Token, renewed.Claims.Expiry)
+			return renewed.Token, nil
+		}
 	}
 
 	// Refresh token

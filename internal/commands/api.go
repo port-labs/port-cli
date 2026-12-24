@@ -49,6 +49,22 @@ func getOrRefreshCommandToken(cmd *cobra.Command, configManager *config.ConfigMa
 	return token, nil
 }
 
+// resolveCommandOrg finds the organization selected by --org, or the default one, with the global flags applied.
+func resolveCommandOrg(cmd *cobra.Command, org string) (*config.ConfigManager, string, *config.OrganizationConfig, error) {
+	flags := GetGlobalFlags(cmd.Context())
+	configManager := config.NewConfigManager(flags.ConfigFile)
+	cfg, err := configManager.LoadWithOverrides(flags.ClientID, flags.ClientSecret, flags.APIURL, org)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("failed to load configuration: %w", err)
+	}
+	useOrg := cfg.GetOrgOrDefault(org)
+	orgConfig, err := cfg.GetOrgConfig(useOrg)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return configManager, useOrg, orgConfig, nil
+}
+
 // RegisterAPI registers the API command and all subcommands.
 func RegisterAPI(rootCmd *cobra.Command) {
 	apiCmd := &cobra.Command{

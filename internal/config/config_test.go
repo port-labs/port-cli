@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/port-labs/port-cli/internal/api"
 )
 
 func TestConfigManager_Load(t *testing.T) {
@@ -169,5 +171,67 @@ func TestConfig_Validate(t *testing.T) {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestConfigManager_DefaultAPIURL(t *testing.T) {
+	for _, name := range []string{"PORT_CLIENT_ID", "PORT_CLIENT_SECRET", "PORT_API_URL", "PORT_DEFAULT_ORG"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("PORT_NO_ENV_FILE", "1")
+
+	defaultURL := func(t *testing.T, manager *ConfigManager, clientID, clientSecret string) string {
+		t.Helper()
+		cfg, err := manager.LoadWithOverrides(clientID, clientSecret, "", "")
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		org, err := cfg.GetOrgConfig(cfg.DefaultOrg)
+		if err != nil {
+			t.Fatalf("org: %v", err)
+		}
+		return org.APIURL
+	}
+
+	t.Run("new config file", func(t *testing.T) {
+		manager := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+		if err := manager.CreateDefaultConfig(); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if got := defaultURL(t, manager, "", ""); got != api.DefaultAPIURL {
+			t.Errorf("API URL = %q, want %q", got, api.DefaultAPIURL)
+		}
+	})
+	t.Run("flags", func(t *testing.T) {
+		manager := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+		if got := defaultURL(t, manager, "id", "secret"); got != api.DefaultAPIURL {
+			t.Errorf("API URL = %q, want %q", got, api.DefaultAPIURL)
+		}
+	})
+	t.Run("environment", func(t *testing.T) {
+		t.Setenv("PORT_CLIENT_ID", "id")
+		t.Setenv("PORT_CLIENT_SECRET", "secret")
+		manager := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+		if got := defaultURL(t, manager, "", ""); got != api.DefaultAPIURL {
+			t.Errorf("API URL = %q, want %q", got, api.DefaultAPIURL)
+		}
+	})
+}
+
+func TestLoadWithDualOverrides_DefaultAPIURL(t *testing.T) {
+	for _, name := range []string{
+		"PORT_CLIENT_ID", "PORT_CLIENT_SECRET", "PORT_API_URL", "PORT_DEFAULT_ORG",
+		"PORT_TARGET_CLIENT_ID", "PORT_TARGET_CLIENT_SECRET", "PORT_TARGET_API_URL",
+	} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("PORT_NO_ENV_FILE", "1")
+	manager := NewConfigManager(filepath.Join(t.TempDir(), "config.yaml"))
+	_, base, target, err := manager.LoadWithDualOverrides("id", "secret", "", "base", "id2", "secret2", "", "target")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if base.APIURL != api.DefaultAPIURL || target.APIURL != api.DefaultAPIURL {
+		t.Errorf("API URLs = %q and %q, want %q", base.APIURL, target.APIURL, api.DefaultAPIURL)
 	}
 }

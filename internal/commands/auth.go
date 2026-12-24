@@ -8,6 +8,7 @@ import (
 
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/auth"
 	"github.com/port-labs/port-cli/internal/config"
 	"github.com/port-labs/port-cli/internal/styles"
@@ -48,6 +49,17 @@ func registerLogin() *cobra.Command {
 	return cmd
 }
 
+// loginOpts returns the login that belongs to an API URL. Port's API rejects tokens issued by auth.port.io, so
+// api.port.io shares the login of api.getport.io.
+func loginOpts(org, apiURL string) auth.LoginOpts {
+	audience := strings.TrimSuffix(strings.Replace(apiURL, ".port.io", ".getport.io", 1), "/v1")
+	baseURL := strings.Replace(audience, "api", "auth", 1)
+	if strings.Contains(apiURL, "stg-01") || strings.Contains(apiURL, "localhost") {
+		baseURL = "https://auth.staging.getport.io"
+	}
+	return auth.LoginOpts{Org: org, BaseURL: baseURL, APIURL: audience}
+}
+
 func runLogin(cmd *cobra.Command, org string, withToken bool) error {
 	ctx := cmd.Context()
 	flags := GetGlobalFlags(cmd.Context())
@@ -85,7 +97,7 @@ func runLogin(cmd *cobra.Command, org string, withToken bool) error {
 		lipgloss.Printf("%s No org provided or configured as default\n", styles.QuestionMark)
 	}
 
-	apiUrl := "https://api.getport.io/v1"
+	apiUrl := api.DefaultAPIURL
 	if flags.APIURL == "" && (orgConfig == nil || orgConfig.APIURL == "") {
 		form := huh.NewForm(
 			huh.NewGroup(
@@ -110,16 +122,7 @@ func runLogin(cmd *cobra.Command, org string, withToken bool) error {
 		apiUrl = flags.APIURL
 	}
 
-	baseUrl := strings.Replace(apiUrl, "api", "auth", 1)
-	if strings.Contains(apiUrl, "stg-01") || strings.Contains(apiUrl, "localhost") {
-		baseUrl = "https://auth.staging.getport.io"
-	}
-
-	token, err := auth.TokenFromOAuth(ctx, auth.LoginOpts{
-		Org:     useOrg,
-		BaseURL: strings.TrimSuffix(baseUrl, "/v1"),
-		APIURL:  strings.TrimSuffix(apiUrl, "/v1"),
-	})
+	token, err := auth.TokenFromOAuth(ctx, loginOpts(useOrg, apiUrl))
 	if err != nil && errors.Is(err, auth.ErrInterrupted) {
 		return err
 	}

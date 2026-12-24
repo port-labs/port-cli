@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/config"
 	"github.com/port-labs/port-cli/internal/modules/skills"
 	"github.com/spf13/cobra"
@@ -46,7 +47,7 @@ func newSkillsModule(flags GlobalFlags) (*skills.Module, *config.ConfigManager, 
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load configuration: %w", err)
 	}
-	orgCfg := &config.OrganizationConfig{APIURL: "https://api.getport.io/v1"}
+	orgCfg := &config.OrganizationConfig{APIURL: api.DefaultAPIURL}
 	orgName := cfg.DefaultOrg
 	if orgName != "" {
 		if oc, ocErr := cfg.GetOrgConfig(orgName); ocErr == nil {
