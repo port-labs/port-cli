@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Changed
+
+- `port factory dashboard`: **My active work** no longer lists items that wait only on your teams. It lists items that wait on you, are assigned to you, or were requested by you. **Waiting for me** still includes items that wait on your teams.
+
 ## 0.7.0
 
 ### Added

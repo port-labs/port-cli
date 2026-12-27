@@ -29,7 +29,7 @@ The header shows it with your first name, such as "Dana's work".
 | Tab | Shows |
 | --- | --- |
 | **Waiting for me** | Items waiting on you or your teams that are *awaiting input* or *failed* |
-| **My active work** | Items waiting on you or your teams, assigned to you, or requested by you that are *queued*, *awaiting input*, *running*, or *failed* |
+| **My active work** | Items waiting on you, assigned to you, or requested by you that are *queued*, *awaiting input*, *running*, or *failed* |
 | **My past work** | Items assigned to or requested by you that are *done* or *cancelled* |
 
 ### Factory work
