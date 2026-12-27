@@ -43,9 +43,22 @@ func TestCallerPresetsUseDynamicUserContext(t *testing.T) {
 		t.Errorf("waiting_for_me query:\n got %v\nwant %v", got, wantJSON)
 	}
 
-	active := toJSON(t, presets[1].Query).(map[string]any)
-	if n := len(active["rules"].([]any)[0].(map[string]any)["rules"].([]any)); n != 4 {
-		t.Errorf("active_work should OR 4 involvement rules, got %d", n)
+	want = `{
+		"combinator": "and",
+		"rules": [
+			{"combinator": "or", "rules": [
+				{"property": "waiting_on_user_ids", "operator": "contains", "value": {"context": "user", "property": "$identifier"}},
+				{"property": "assignee_id", "operator": "=", "value": {"context": "user", "property": "$identifier"}},
+				{"property": "requested_by_id", "operator": "=", "value": {"context": "user", "property": "$identifier"}}
+			]},
+			{"property": "state", "operator": "in", "value": ["queued", "awaiting_input", "running", "failed"]}
+		]
+	}`
+	if err := json.Unmarshal([]byte(want), &wantJSON); err != nil {
+		t.Fatal(err)
+	}
+	if got := toJSON(t, presets[1].Query); !reflect.DeepEqual(got, wantJSON) {
+		t.Errorf("active_work query:\n got %v\nwant %v", got, wantJSON)
 	}
 }
 
