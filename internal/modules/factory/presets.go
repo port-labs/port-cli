@@ -61,9 +61,13 @@ func (s Subject) teams() Operand {
 	return ContextRef{Context: "userTeams", Property: "$identifier"}
 }
 
+func (s Subject) waitingOnUserRule() Rule {
+	return Rule{Property: "waiting_on_user_ids", Operator: "contains", Value: s.user()}
+}
+
 func (s Subject) waitingForMeRules() []Node {
 	return []Node{
-		Rule{Property: "waiting_on_user_ids", Operator: "contains", Value: s.user()},
+		s.waitingOnUserRule(),
 		Rule{Property: "waiting_on_team_ids", Operator: "containsAny", Value: s.teams()},
 	}
 }
@@ -107,7 +111,7 @@ func (s Subject) Presets() []Preset {
 			Identifier: "active_work",
 			Title:      "My active work",
 			Query: allOf(
-				anyOf(s.waitingForMeRules(), s.assigneeOrRequesterRules()),
+				anyOf([]Node{s.waitingOnUserRule()}, s.assigneeOrRequesterRules()),
 				stateIn(StateQueued, StateAwaitingInput, StateRunning, StateFailed),
 			),
 			Empty: "You have no active work items.",

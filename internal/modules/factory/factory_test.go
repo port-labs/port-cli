@@ -19,33 +19,57 @@ func toJSON(t *testing.T, v any) any {
 	return out
 }
 
-func TestCallerPresetsUseDynamicUserContext(t *testing.T) {
-	presets := Subject{}.Presets()
-	if len(presets) != 3 {
-		t.Fatalf("want 3 presets, got %d", len(presets))
-	}
-
-	want := `{
-		"combinator": "and",
-		"rules": [
-			{"combinator": "or", "rules": [
-				{"property": "waiting_on_user_ids", "operator": "contains", "value": {"context": "user", "property": "$identifier"}},
-				{"property": "waiting_on_team_ids", "operator": "containsAny", "value": {"context": "userTeams", "property": "$identifier"}}
-			]},
-			{"property": "state", "operator": "in", "value": ["awaiting_input", "failed"]}
-		]
-	}`
+func assertQuery(t *testing.T, preset Preset, want string) {
+	t.Helper()
 	var wantJSON any
 	if err := json.Unmarshal([]byte(want), &wantJSON); err != nil {
 		t.Fatal(err)
 	}
-	if got := toJSON(t, presets[0].Query); !reflect.DeepEqual(got, wantJSON) {
-		t.Errorf("waiting_for_me query:\n got %v\nwant %v", got, wantJSON)
+	if got := toJSON(t, preset.Query); !reflect.DeepEqual(got, wantJSON) {
+		t.Errorf("%s query:\n got %v\nwant %v", preset.Identifier, got, wantJSON)
 	}
+}
 
-	active := toJSON(t, presets[1].Query).(map[string]any)
-	if n := len(active["rules"].([]any)[0].(map[string]any)["rules"].([]any)); n != 4 {
-		t.Errorf("active_work should OR 4 involvement rules, got %d", n)
+func TestCallerPresetsUseDynamicUserContext(t *testing.T) {
+	presets := Subject{}.Presets()
+	want := map[string]string{
+		"waiting_for_me": `{
+			"combinator": "and",
+			"rules": [
+				{"combinator": "or", "rules": [
+					{"property": "waiting_on_user_ids", "operator": "contains", "value": {"context": "user", "property": "$identifier"}},
+					{"property": "waiting_on_team_ids", "operator": "containsAny", "value": {"context": "userTeams", "property": "$identifier"}}
+				]},
+				{"property": "state", "operator": "in", "value": ["awaiting_input", "failed"]}
+			]
+		}`,
+		"active_work": `{
+			"combinator": "and",
+			"rules": [
+				{"combinator": "or", "rules": [
+					{"property": "waiting_on_user_ids", "operator": "contains", "value": {"context": "user", "property": "$identifier"}},
+					{"property": "assignee_id", "operator": "=", "value": {"context": "user", "property": "$identifier"}},
+					{"property": "requested_by_id", "operator": "=", "value": {"context": "user", "property": "$identifier"}}
+				]},
+				{"property": "state", "operator": "in", "value": ["queued", "awaiting_input", "running", "failed"]}
+			]
+		}`,
+		"past_work": `{
+			"combinator": "and",
+			"rules": [
+				{"combinator": "or", "rules": [
+					{"property": "assignee_id", "operator": "=", "value": {"context": "user", "property": "$identifier"}},
+					{"property": "requested_by_id", "operator": "=", "value": {"context": "user", "property": "$identifier"}}
+				]},
+				{"property": "state", "operator": "in", "value": ["done", "cancelled"]}
+			]
+		}`,
+	}
+	if len(presets) != len(want) {
+		t.Fatalf("want %d presets, got %d", len(want), len(presets))
+	}
+	for _, p := range presets {
+		assertQuery(t, p, want[p.Identifier])
 	}
 }
 
@@ -59,13 +83,7 @@ func TestFactoryWorkPresetsFilterByStateOnly(t *testing.T) {
 		t.Fatalf("want %d presets, got %d", len(want), len(presets))
 	}
 	for _, p := range presets {
-		var wantJSON any
-		if err := json.Unmarshal([]byte(want[p.Identifier]), &wantJSON); err != nil {
-			t.Fatal(err)
-		}
-		if got := toJSON(t, p.Query); !reflect.DeepEqual(got, wantJSON) {
-			t.Errorf("%s query:\n got %v\nwant %v", p.Identifier, got, wantJSON)
-		}
+		assertQuery(t, p, want[p.Identifier])
 	}
 }
 
@@ -78,6 +96,17 @@ func TestSubjectPresetsUseLiteralValues(t *testing.T) {
 	if v := rules[1].(map[string]any)["value"]; !reflect.DeepEqual(v, []any{"t1"}) {
 		t.Errorf("teams value = %v", v)
 	}
+	assertQuery(t, presets[1], `{
+		"combinator": "and",
+		"rules": [
+			{"combinator": "or", "rules": [
+				{"property": "waiting_on_user_ids", "operator": "contains", "value": "a@b.io"},
+				{"property": "assignee_id", "operator": "=", "value": "a@b.io"},
+				{"property": "requested_by_id", "operator": "=", "value": "a@b.io"}
+			]},
+			{"property": "state", "operator": "in", "value": ["queued", "awaiting_input", "running", "failed"]}
+		]
+	}`)
 }
 
 func TestDecisionBody(t *testing.T) {
