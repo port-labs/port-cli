@@ -404,7 +404,7 @@ func expectedArtifacts(stage *DetailStage) []ExpectedArtifact {
 		return nil
 	}
 	for _, c := range stage.Checkpoints {
-		if c.Type != CheckpointSchema || c.Schema == nil {
+		if !isArtifactCheckpoint(c.Type) || c.Schema == nil {
 			continue
 		}
 		var out []ExpectedArtifact

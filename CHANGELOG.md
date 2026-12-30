@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Changed
+
+- Software Factory checkpoint type `schema` is now `artifact` in factory module types and examples. The CLI still accepts the legacy `schema` type when reading stages from the API until stored data is migrated.
+
 ## 0.7.1
 
 ### Changed

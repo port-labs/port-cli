@@ -78,7 +78,7 @@ The numbered attempt of a stage run, counted against max tries. Answering a need
 ### Checkpoints and human input
 
 **Checkpoint**:
-A condition a stage must satisfy before it completes. It is one of three types: human input, entity condition, or schema.
+A condition a stage must satisfy before it completes. It is one of three types: human input, entity condition, or artifact.
 
 _Avoid_: Check, gate
 
@@ -96,7 +96,7 @@ A user, team, or role allowed to answer a pending input. A viewer can answer whe
 
 _Avoid_: Approver, reviewer
 
-**Schema checkpoint**:
+**Artifact checkpoint**:
 A checkpoint type whose schema defines the artifacts the stage is expected to produce.
 
 **Waiting on**:
