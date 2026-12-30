@@ -206,14 +206,20 @@ type CheckpointType string
 const (
 	CheckpointHumanInput      CheckpointType = "human_input"
 	CheckpointEntityCondition CheckpointType = "entity_condition"
-	CheckpointSchema          CheckpointType = "schema"
+	CheckpointArtifact        CheckpointType = "artifact"
+	// checkpointSchema is the legacy checkpoint type name; the API may still return it until backfill completes.
+	checkpointSchema CheckpointType = "schema"
 )
+
+func isArtifactCheckpoint(typ CheckpointType) bool {
+	return typ == CheckpointArtifact || typ == checkpointSchema
+}
 
 type Checkpoint struct {
 	Identifier string         `json:"identifier"`
 	Type       CheckpointType `json:"type"`
 	Title      string         `json:"title"`
-	Schema     *InputSchema   `json:"schema"` // the expected artifacts, on "schema" checkpoints
+	Schema     *InputSchema   `json:"schema"` // the expected artifacts, on artifact checkpoints
 }
 
 type RunState string

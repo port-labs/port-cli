@@ -47,12 +47,25 @@ func TestInputSchemaKeepsJSONPropertyOrder(t *testing.T) {
 
 func TestExpectedArtifactsKeepSchemaOrder(t *testing.T) {
 	var stage DetailStage
-	raw := `{"checkpoints":[{"type":"schema","schema":{"properties":{"pr_url":{"format":"url"},"design":{"type":"object"}}}}]}`
+	raw := `{"checkpoints":[{"type":"artifact","schema":{"properties":{"pr_url":{"format":"url"},"design":{"type":"object"}}}}]}`
 	if err := json.Unmarshal([]byte(raw), &stage); err != nil {
 		t.Fatal(err)
 	}
 	got := expectedArtifacts(&stage)
 	want := []ExpectedArtifact{{Key: "pr_url", Title: "Pr url", Type: "url"}, {Key: "design", Title: "Design", Type: "json"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expectedArtifacts = %+v, want %+v", got, want)
+	}
+}
+
+func TestExpectedArtifactsAcceptLegacySchemaCheckpointType(t *testing.T) {
+	var stage DetailStage
+	raw := `{"checkpoints":[{"type":"schema","schema":{"properties":{"pr_url":{"format":"url"}}}}]}`
+	if err := json.Unmarshal([]byte(raw), &stage); err != nil {
+		t.Fatal(err)
+	}
+	got := expectedArtifacts(&stage)
+	want := []ExpectedArtifact{{Key: "pr_url", Title: "Pr url", Type: "url"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("expectedArtifacts = %+v, want %+v", got, want)
 	}

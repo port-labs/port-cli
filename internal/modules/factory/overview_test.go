@@ -101,7 +101,7 @@ func TestPanelArtifactsAndChecks(t *testing.T) {
 	d := &Detail{
 		WorkItem: DetailWorkItem{Stage: "code", State: StateAwaitingInput, LatestStageRun: "wi-2"},
 		Stage: &DetailStage{Identifier: "code", Title: "Code", MaxTries: 3, Checkpoints: []Checkpoint{
-			{Identifier: "artifacts", Type: "schema", Schema: &schema},
+			{Identifier: "artifacts", Type: CheckpointArtifact, Schema: &schema},
 			{Identifier: "approve", Type: "human_input", Title: "Approve?"},
 			{Identifier: "merged", Type: "entity_condition", Title: "Merged"},
 		}},
