@@ -137,7 +137,7 @@ func TestComparePages_ProtectedPages(t *testing.T) {
 		{"identifier": "$run", "protected": true, "widgets": widgets("dst", "a")},
 	}
 
-	create, update, skip, _ := comparer.comparePages(source, current, nil, map[string]bool{"jiraProject": true})
+	create, update, skip, _ := comparer.comparePages(source, current, nil, map[string]bool{"jiraProject": true}, nil)
 	if len(create) != 0 {
 		t.Errorf("protected pages must never be created, got %#v", create)
 	}
@@ -163,11 +163,11 @@ func TestComparePages_ProtectedPageNestedWidgetChange(t *testing.T) {
 	}
 	current := []api.Page{{"identifier": "$home", "protected": true, "widgets": group("dst", "dst-child", "Welcome")}}
 
-	_, update, _, _ := comparer.comparePages([]api.Page{{"identifier": "$home", "protected": true, "widgets": group("src", "src-child", "Hello")}}, current, nil, nil)
+	_, update, _, _ := comparer.comparePages([]api.Page{{"identifier": "$home", "protected": true, "widgets": group("src", "src-child", "Hello")}}, current, nil, nil, nil)
 	if len(update) != 1 {
 		t.Errorf("expected a nested widget change to update $home, got %v", update)
 	}
-	_, update, skip, _ := comparer.comparePages([]api.Page{{"identifier": "$home", "protected": true, "widgets": group("src", "src-child", "Welcome")}}, current, nil, nil)
+	_, update, skip, _ := comparer.comparePages([]api.Page{{"identifier": "$home", "protected": true, "widgets": group("src", "src-child", "Welcome")}}, current, nil, nil, nil)
 	if len(update) != 0 || len(skip) != 1 {
 		t.Errorf("expected nested widget ids alone to be ignored, got update=%v skip=%v", update, skip)
 	}
@@ -180,11 +180,11 @@ func TestComparePages_ProtectedPageHiddenQueryOrder(t *testing.T) {
 	}
 	current := []api.Page{{"identifier": "serviceEntity", "protected": true, "widgets": properties("labels", "ports", "type")}}
 
-	_, update, skip, _ := comparer.comparePages([]api.Page{{"identifier": "serviceEntity", "protected": true, "widgets": properties("type", "ports", "labels")}}, current, nil, nil)
+	_, update, skip, _ := comparer.comparePages([]api.Page{{"identifier": "serviceEntity", "protected": true, "widgets": properties("type", "ports", "labels")}}, current, nil, nil, nil)
 	if len(update) != 0 || len(skip) != 1 {
 		t.Errorf("expected hidden properties in another order to be skipped, got update=%v skip=%v", update, skip)
 	}
-	_, update, _, _ = comparer.comparePages([]api.Page{{"identifier": "serviceEntity", "protected": true, "widgets": properties("type", "ports")}}, current, nil, nil)
+	_, update, _, _ = comparer.comparePages([]api.Page{{"identifier": "serviceEntity", "protected": true, "widgets": properties("type", "ports")}}, current, nil, nil, nil)
 	if len(update) != 1 {
 		t.Errorf("expected a changed hidden property set to update serviceEntity, got %v", update)
 	}
@@ -194,7 +194,7 @@ func TestComparePages_ProtectedPageMissingFromTargetWarns(t *testing.T) {
 	comparer := &DiffComparer{}
 	pages := []api.Page{{"identifier": "serviceEntity", "protected": true, "widgets": []interface{}{}}}
 
-	create, update, skip, warnings := comparer.comparePages(pages, nil, nil, nil)
+	create, update, skip, warnings := comparer.comparePages(pages, nil, nil, nil, nil)
 	if len(create) != 0 || len(update) != 0 || len(skip) != 1 {
 		t.Fatalf("expected the page to be skipped, got create=%d update=%d skip=%d", len(create), len(update), len(skip))
 	}
@@ -203,11 +203,27 @@ func TestComparePages_ProtectedPageMissingFromTargetWarns(t *testing.T) {
 	}
 }
 
+func TestComparePages_ProtectedPagesOfExcludedBlueprintsAreSkipped(t *testing.T) {
+	page := func(id, blueprint, text string) api.Page {
+		return api.Page{"identifier": id, "blueprint": blueprint, "protected": true, "widgets": []interface{}{map[string]interface{}{"markdown": text}}}
+	}
+	source := []api.Page{page("serviceEntity", "service", "new"), page("missingEntity", "service", "new"), page("domainEntity", "domain", "new"), page("$home", "", "new")}
+	current := []api.Page{page("serviceEntity", "service", "old"), page("domainEntity", "domain", "old"), page("$home", "", "old")}
+
+	_, update, skip, warnings := (&DiffComparer{}).comparePages(source, current, nil, nil, []string{"service", ""})
+	if len(update) != 2 || update[0]["identifier"] != "domainEntity" || update[1]["identifier"] != "$home" {
+		t.Errorf("expected only pages outside the excluded blueprint to be updated, got %v", update)
+	}
+	if len(skip) != 2 || len(warnings) != 0 {
+		t.Errorf("expected the excluded blueprint's pages to be skipped without a warning, got skip=%v warnings=%v", skip, warnings)
+	}
+}
+
 func TestComparePages_ProtectedPageNilAndEmptyWidgetsAreEqual(t *testing.T) {
 	comparer := &DiffComparer{}
 	current := []api.Page{{"identifier": "$home", "widgets": []interface{}{}}}
 
-	_, update, skip, _ := comparer.comparePages([]api.Page{{"identifier": "$home", "protected": true}}, current, nil, nil)
+	_, update, skip, _ := comparer.comparePages([]api.Page{{"identifier": "$home", "protected": true}}, current, nil, nil, nil)
 	if len(update) != 0 || len(skip) != 1 {
 		t.Fatalf("expected missing and empty widgets to be equal, got update=%d skip=%d", len(update), len(skip))
 	}

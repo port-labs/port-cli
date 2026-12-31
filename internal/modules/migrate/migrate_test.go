@@ -1733,6 +1733,7 @@ func TestImportToTarget_ProtectedPageRetryOutcomes(t *testing.T) {
 	additionalProperty := map[string]interface{}{"ok": false, "error": "invalid_request", "message": "must NOT have additional properties"}
 	layoutManaged := map[string]interface{}{"ok": false, "error": "page_update_outside_filters_not_allowed"}
 	notCreatable := map[string]interface{}{"ok": false, "error": "page_type_not_allowed_for_creation"}
+	agentRejected := map[string]interface{}{"ok": false, "error": "invalid_request", "message": "must have required property agentIdentifier"}
 	tests := []struct {
 		name        string
 		create      bool
@@ -1745,6 +1746,7 @@ func TestImportToTarget_ProtectedPageRetryOutcomes(t *testing.T) {
 	}{
 		{name: "layout-managed after the no-nav retry is a warning", patches: []map[string]interface{}{additionalProperty, layoutManaged}, patchStatus: http.StatusUnprocessableEntity, wantWarning: true},
 		{name: "non-layout server error is an error", patches: []map[string]interface{}{{"ok": false, "error": "not_implemented"}}, patchStatus: http.StatusNotImplemented, wantError: true},
+		{name: "agent widget rejected on update is a warning, not an update", patches: []map[string]interface{}{agentRejected, agentRejected}, patchStatus: http.StatusUnprocessableEntity, wantWarning: true},
 		{name: "create refused for a generated page falls back to update", create: true, posts: []map[string]interface{}{notCreatable}, wantUpdated: 1},
 		{name: "create refused after the no-nav retry falls back to update", create: true, posts: []map[string]interface{}{additionalProperty, notCreatable}, wantUpdated: 1},
 	}

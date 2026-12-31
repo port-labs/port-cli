@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/port-labs/port-cli/internal/api"
@@ -84,7 +85,9 @@ func (d *DiffComparer) Compare(ctx context.Context, importData *export.Data, opt
 			newBlueprints[id] = true
 		}
 	}
-	result.PagesToCreate, result.PagesToUpdate, result.PagesToSkip, result.Warnings = d.comparePages(importData.Pages, currentData.Pages, opts.IncludeResources, newBlueprints)
+	var pageWarnings []ValidationWarning
+	result.PagesToCreate, result.PagesToUpdate, result.PagesToSkip, pageWarnings = d.comparePages(importData.Pages, currentData.Pages, opts.IncludeResources, newBlueprints, opts.ExcludeBlueprints)
+	result.Warnings = append(result.Warnings, pageWarnings...)
 	result.IntegrationsToUpdate, result.IntegrationsToSkip = d.compareIntegrations(importData.Integrations, currentData.Integrations, opts.IncludeResources)
 
 	// Compare permissions when included (or when no --include filter is set)
@@ -516,7 +519,7 @@ func sortedStrings(items []interface{}) []interface{} {
 }
 
 // comparePages compares import pages with current pages.
-func (d *DiffComparer) comparePages(importPages, currentPages []api.Page, includeResources []string, newBlueprints map[string]bool) (create, update, skip []api.Page, warnings []ValidationWarning) {
+func (d *DiffComparer) comparePages(importPages, currentPages []api.Page, includeResources []string, newBlueprints map[string]bool, excludedBlueprints []string) (create, update, skip []api.Page, warnings []ValidationWarning) {
 	if !shouldImport("pages", includeResources) {
 		return nil, nil, nil, nil
 	}
@@ -539,7 +542,9 @@ func (d *DiffComparer) comparePages(importPages, currentPages []api.Page, includ
 		// Port generates protected pages, so they can't be created, but their widgets can be customized.
 		if protected, _ := page["protected"].(bool); protected {
 			blueprint, _ := page["blueprint"].(string)
-			if !exists && newBlueprints[blueprint] {
+			if blueprint != "" && slices.Contains(excludedBlueprints, blueprint) {
+				skip = append(skip, page)
+			} else if !exists && newBlueprints[blueprint] {
 				update = append(update, page)
 			} else if exists && !widgetsEqual(page["widgets"], currentPage["widgets"]) {
 				update = append(update, page)

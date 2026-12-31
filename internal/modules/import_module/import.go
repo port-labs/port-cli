@@ -1735,6 +1735,28 @@ func IsPageLayoutManagedError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "page_update_outside_filters_not_allowed")
 }
 
+// UpdatePageWithoutWidgets updates everything but the widgets. It sends nothing and returns false when only widgets were to be updated.
+func UpdatePageWithoutWidgets(ctx context.Context, client *api.Client, pageID string, page api.Page) (bool, error) {
+	rest := make(api.Page, len(page))
+	hasFields := false
+	for k, v := range page {
+		if k != "widgets" {
+			rest[k] = v
+			hasFields = hasFields || k != "identifier"
+		}
+	}
+	if !hasFields {
+		return false, nil
+	}
+	_, err := client.UpdatePage(ctx, pageID, rest)
+	return err == nil, err
+}
+
+// WidgetsRejectedMessage is the warning for a protected page whose agent widgets Port rejected.
+func WidgetsRejectedMessage(pageID string) string {
+	return fmt.Sprintf("Page %s was not updated: Port rejected its AI agent widgets", pageID)
+}
+
 // Pages that Port generates itself (e.g. entity pages) can only be updated.
 func IsPageTypeNotAllowedForCreationError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "page_type_not_allowed_for_creation")
@@ -2211,16 +2233,29 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 	createPosted = pageForCreate
 	createdPage, err = i.client.CreatePage(ctx, createPosted)
 
+	warnProtectedPage := func(message string) {
+		result.Warnings = append(result.Warnings, ValidationWarning{
+			Type:    "protected_resource",
+			Message: message,
+			Details: []string{pageID},
+		})
+	}
 	pageUpdateFailed := func(err error) {
 		if IsPageLayoutManagedError(err) {
-			result.Warnings = append(result.Warnings, ValidationWarning{
-				Type:    "protected_resource",
-				Message: fmt.Sprintf("Page %s layout is managed by Port; only table filters can be changed", pageID),
-				Details: []string{pageID},
-			})
+			warnProtectedPage(fmt.Sprintf("Page %s layout is managed by Port; only table filters can be changed", pageID))
 			return
 		}
 		i.errors.Add(err, "page", pageID)
+	}
+	updateWithoutWidgets := func() {
+		updated, err := UpdatePageWithoutWidgets(ctx, i.client, pageID, pageForUpdate)
+		if err != nil {
+			pageUpdateFailed(err)
+		} else if updated {
+			result.PagesUpdated++
+		} else {
+			warnProtectedPage(WidgetsRejectedMessage(pageID))
+		}
 	}
 
 	needsUpdate := false
@@ -2248,18 +2283,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 		// Create failed with agentIdentifier — check if the page already exists.
 		existingPage, fetchErr := i.client.GetPage(ctx, pageID)
 		if fetchErr == nil && existingPage != nil {
-			pageWithoutWidgets := make(api.Page)
-			for k, v := range pageForUpdate {
-				if k != "widgets" {
-					pageWithoutWidgets[k] = v
-				}
-			}
-			_, updateErr := i.client.UpdatePage(ctx, pageID, pageWithoutWidgets)
-			if updateErr != nil {
-				pageUpdateFailed(updateErr)
-			} else {
-				result.PagesUpdated++
-			}
+			updateWithoutWidgets()
 		} else {
 			i.errors.Add(err, "page", pageID)
 		}
@@ -2299,18 +2323,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 				_, retryErr := i.client.UpdatePage(ctx, pageID, pageForUpdate)
 				if retryErr != nil {
 					// Last resort: update without widgets.
-					pageWithoutWidgets := make(api.Page)
-					for k, v := range pageForUpdate {
-						if k != "widgets" {
-							pageWithoutWidgets[k] = v
-						}
-					}
-					_, lastErr := i.client.UpdatePage(ctx, pageID, pageWithoutWidgets)
-					if lastErr != nil {
-						pageUpdateFailed(lastErr)
-					} else {
-						result.PagesUpdated++
-					}
+					updateWithoutWidgets()
 				} else {
 					result.PagesUpdated++
 				}

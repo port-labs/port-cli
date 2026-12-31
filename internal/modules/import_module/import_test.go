@@ -553,6 +553,8 @@ var (
 	}}
 )
 
+var pageAgentIdentifierResponse = pageResponse{http.StatusUnprocessableEntity, map[string]interface{}{"ok": false, "error": "invalid_request", "message": "must have required property agentIdentifier"}}
+
 func TestImportPages_ProtectedPageRetryOutcomes(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -573,6 +575,17 @@ func TestImportPages_ProtectedPageRetryOutcomes(t *testing.T) {
 			posts:     []pageResponse{pageNotCreatableResponse},
 			patches:   []pageResponse{{http.StatusNotImplemented, map[string]interface{}{"ok": false, "error": "not_implemented"}}},
 			wantError: true,
+		},
+		{
+			name:        "agent widget rejected on update is a warning, not an update",
+			posts:       []pageResponse{pageNotCreatableResponse},
+			patches:     []pageResponse{pageAgentIdentifierResponse, pageAgentIdentifierResponse},
+			wantWarning: true,
+		},
+		{
+			name:        "agent widget rejected on create is a warning, not an update",
+			posts:       []pageResponse{pageAgentIdentifierResponse},
+			wantWarning: true,
 		},
 		{
 			name:        "create retry refused for a generated page falls back to update",

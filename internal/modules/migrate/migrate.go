@@ -1702,14 +1702,17 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 						result.PagesUpdated++
 						mu.Unlock()
 					}
+					addPageWarning := func(message string) {
+						mu.Lock()
+						result.Warnings = append(result.Warnings, message)
+						mu.Unlock()
+					}
 					addPageUpdateError := func(err error) {
 						if !import_module.IsPageLayoutManagedError(err) {
 							addPageError(err)
 							return
 						}
-						mu.Lock()
-						result.Warnings = append(result.Warnings, fmt.Sprintf("Page %s layout is managed by Port; only table filters can be changed", pageID))
-						mu.Unlock()
+						addPageWarning(fmt.Sprintf("Page %s layout is managed by Port; only table filters can be changed", pageID))
 					}
 					updateExistingPage := func() {
 						cleanedPage := import_module.ProtectedPageWidgetsOnly(apiPage, import_module.CleanPageForUpdate(apiPage))
@@ -1734,17 +1737,13 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 								}
 								_, retryErr := m.targetClient.UpdatePage(stepCtx, pageID, cleanedPage)
 								if retryErr != nil {
-									noWidgets := make(api.Page)
-									for k, v := range cleanedPage {
-										if k != "widgets" {
-											noWidgets[k] = v
-										}
-									}
-									_, lastErr := m.targetClient.UpdatePage(stepCtx, pageID, noWidgets)
+									updated, lastErr := import_module.UpdatePageWithoutWidgets(stepCtx, m.targetClient, pageID, cleanedPage)
 									if lastErr != nil {
 										addPageUpdateError(lastErr)
-									} else {
+									} else if updated {
 										markPageUpdated()
+									} else {
+										addPageWarning(import_module.WidgetsRejectedMessage(pageID))
 									}
 								} else {
 									markPageUpdated()
