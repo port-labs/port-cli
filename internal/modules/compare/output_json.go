@@ -3,6 +3,8 @@ package compare
 import (
 	"encoding/json"
 	"io"
+	"maps"
+	"slices"
 )
 
 // JSONOutput represents the JSON output structure.
@@ -13,6 +15,9 @@ type JSONOutput struct {
 	Summary   JSONSummary                 `json:"summary"`
 	Identical bool                        `json:"identical"`
 	Diffs     map[string]JSONResourceDiff `json:"differences"`
+	// Requested resource types that were left out, so Identical says nothing about them.
+	NotCompared []string `json:"not_compared"`
+	Warnings    []string `json:"warnings"`
 }
 
 // JSONSummary represents the overall summary.
@@ -67,8 +72,12 @@ func (f *JSONFormatter) Format(result *CompareResult) error {
 			TotalModified: f.sumModified(result),
 			TotalRemoved:  f.sumRemoved(result),
 		},
-		Diffs: make(map[string]JSONResourceDiff),
+		Diffs:       make(map[string]JSONResourceDiff),
+		NotCompared: slices.AppendSeq([]string{}, maps.Keys(result.NotCompared)),
+		Warnings:    append([]string{}, result.Warnings...),
 	}
+
+	slices.Sort(output.NotCompared)
 
 	// Add each resource type
 	f.addResourceDiff(output.Diffs, "blueprints", result.Blueprints)

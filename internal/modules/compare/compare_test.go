@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -835,6 +836,33 @@ func TestExecute_FileWithoutTeamsAndUsersIsNotADifference(t *testing.T) {
 		if !result.Identical || len(result.Warnings) != 0 {
 			t.Errorf("%s: expected no difference and no warning, got identical=%v warnings=%v", name, result.Identical, result.Warnings)
 		}
+	}
+
+	for _, opts := range []Options{{SourceFile: empty, TargetFile: full}, {SourceFile: full, TargetFile: empty}} {
+		opts.IncludeResources = []string{"teams"}
+		_, err := NewModule(nil).Execute(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "teams can't be compared because") || !strings.Contains(err.Error(), "old.json") {
+			t.Errorf("expected an error for requested teams that the file doesn't have, got %v", err)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := NewJSONFormatter(&buf).Format(compare(empty, full)); err != nil {
+		t.Fatal(err)
+	}
+	var output JSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(output.NotCompared, []string{"teams", "users"}) || len(output.Warnings) != 2 {
+		t.Errorf("expected the JSON output to list teams and users as not compared, got %v and %v", output.NotCompared, output.Warnings)
+	}
+	buf.Reset()
+	if err := NewJSONFormatter(&buf).Format(compare(full, full)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"not_compared": []`) || !strings.Contains(buf.String(), `"warnings": []`) {
+		t.Errorf("expected empty lists when everything was compared, got %s", buf.String())
 	}
 
 	source := &OrgData{Name: "a", Data: &export.Data{}}

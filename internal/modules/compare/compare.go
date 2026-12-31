@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/port-labs/port-cli/internal/config"
@@ -58,6 +59,11 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*CompareResult, err
 
 	markMissingFromFile(sourceData, targetData, opts.IncludeResources)
 	markMissingFromFile(targetData, sourceData, opts.IncludeResources)
+	if len(opts.IncludeResources) > 0 {
+		if err := errors.Join(notInFileError(sourceData), notInFileError(targetData)); err != nil {
+			return nil, err
+		}
+	}
 
 	// Compute differences
 	differ := NewDiffer()
@@ -88,6 +94,20 @@ func markMissingFromFile(file, other *OrgData, include []string) {
 	}
 	mark("teams", len(file.Data.Teams), len(other.Data.Teams))
 	mark("users", len(file.Data.Users), len(other.Data.Users))
+}
+
+// Leaving out a resource that was requested with --include would report a false match.
+func notInFileError(org *OrgData) error {
+	var missing []string
+	for _, resource := range []string{"teams", "users"} {
+		if errors.Is(org.Data.Unavailable[resource], errNotInFile) {
+			missing = append(missing, resource)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s can't be compared because %s contains none (older CLI versions and --skip-entities leave them out)", strings.Join(missing, " and "), org.Name)
 }
 
 func unavailableWarnings(org *OrgData) []string {
