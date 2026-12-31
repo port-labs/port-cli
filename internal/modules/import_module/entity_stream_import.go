@@ -258,6 +258,10 @@ func (i *Importer) ImportBlueprintEntities(
 			return nil
 		}
 		currentEntity, exists := currentMap[entityID]
+		if bpID == "_user" {
+			entity = withoutUserStatus(entity)
+			currentEntity = keptByUserMerge(entity, currentEntity)
+		}
 		if exists && resourcesEqual(entity, currentEntity, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
 			if opts.OnEntitySkipped != nil {
 				opts.OnEntitySkipped(entity)

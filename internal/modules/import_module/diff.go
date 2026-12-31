@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/modules/export"
@@ -46,6 +48,7 @@ type DiffResult struct {
 	BlueprintPermissions []PermissionsChange
 	ActionPermissions    []PermissionsChange
 	PagePermissions      []PermissionsChange
+	Warnings             []ValidationWarning
 }
 
 // DiffComparer compares import data with current organization state.
@@ -90,6 +93,7 @@ func (d *DiffComparer) Compare(ctx context.Context, importData *export.Data, opt
 	if shouldImport("page-permissions", opts.IncludeResources) {
 		result.PagePermissions = comparePermissions(currentData.PagePermissions, importData.PagePermissions)
 	}
+	result.Warnings = append(result.Warnings, madeOptionalWarnings(result.BlueprintsToUpdate, currentData.Blueprints)...)
 
 	return result, nil
 }
@@ -198,6 +202,44 @@ var portManagedBlueprints = map[string]bool{
 	"_rule": true, // Managed through scorecards, not directly editable
 }
 
+// Items that exist only in the target survive an update, so they are not a difference.
+func blueprintMergeIsNoop(desired, current api.Blueprint) bool {
+	merged := make(api.Blueprint, len(current))
+	for k, v := range current {
+		merged[k] = v
+	}
+	MergeBlueprintInto(merged, desired)
+	return resourcesEqual(merged, current, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"})
+}
+
+func madeOptionalWarnings(updates, currentBPs []api.Blueprint) []ValidationWarning {
+	currentByID := make(map[string]api.Blueprint, len(currentBPs))
+	for _, bp := range currentBPs {
+		id, _ := bp["identifier"].(string)
+		currentByID[id] = bp
+	}
+	var warnings []ValidationWarning
+	for _, bp := range updates {
+		id, _ := bp["identifier"].(string)
+		current, exists := currentByID[id]
+		if !exists || systemblueprints.PrefersPatchUpdate(id) {
+			continue
+		}
+		current = maps.Clone(current)
+		dropMovedItems(current, bp)
+		properties, relations := targetOnlyRequired(current, bp)
+		if names := append(properties, relations...); len(names) > 0 {
+			sort.Strings(names)
+			warnings = append(warnings, ValidationWarning{
+				Type:    "required_made_optional",
+				Message: fmt.Sprintf("Blueprint %s: required items that only the target defines become optional: %s", id, strings.Join(names, ", ")),
+				Details: names,
+			})
+		}
+	}
+	return warnings
+}
+
 // compareBlueprints compares import blueprints with current blueprints.
 func (d *DiffComparer) compareBlueprints(importBPs, currentBPs []api.Blueprint, includeResources []string) (create, update, skip []api.Blueprint) {
 	if !shouldImport("blueprints", includeResources) {
@@ -241,7 +283,7 @@ func (d *DiffComparer) compareBlueprints(importBPs, currentBPs []api.Blueprint, 
 			update = append(update, bp)
 		} else if isSystemPatch {
 			skip = append(skip, bp)
-		} else if !resourcesEqual(bp, currentBP, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
+		} else if !blueprintMergeIsNoop(bp, currentBP) {
 			update = append(update, bp)
 		} else {
 			skip = append(skip, bp)
@@ -249,6 +291,22 @@ func (d *DiffComparer) compareBlueprints(importBPs, currentBPs []api.Blueprint, 
 	}
 
 	return create, update, skip
+}
+
+// _user upserts merge, so a value the source does not send stays in the target and is not a difference.
+func keptByUserMerge(sent, current api.Entity) api.Entity {
+	notSentIn := func(sent map[string]interface{}) func(string) bool {
+		return func(k string) bool { _, ok := sent[k]; return !ok }
+	}
+	narrowed := api.Entity(withoutKeys(current, notSentIn(sent)))
+	for _, section := range []string{"properties", "relations"} {
+		sentItems, sentOK := sent[section].(map[string]interface{})
+		currentItems, currentOK := current[section].(map[string]interface{})
+		if sentOK && currentOK {
+			narrowed[section] = withoutKeys(currentItems, notSentIn(sentItems))
+		}
+	}
+	return narrowed
 }
 
 // compareEntities compares import entities with current entities.
@@ -276,6 +334,10 @@ func (d *DiffComparer) compareEntities(importEnts, currentEnts []api.Entity, inc
 
 		key := fmt.Sprintf("%s:%s", blueprintID, entityID)
 		currentEnt, exists := currentMap[key]
+		if blueprintID == "_user" {
+			ent = withoutUserStatus(ent)
+			currentEnt = keptByUserMerge(ent, currentEnt)
+		}
 		if !exists {
 			create = append(create, ent)
 		} else if !resourcesEqual(ent, currentEnt, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
@@ -411,7 +473,7 @@ func (d *DiffComparer) compareUsers(importUsers, currentUsers []api.User, includ
 		currentUser, exists := currentMap[email]
 		if !exists {
 			create = append(create, user)
-		} else if !resourcesEqual(user, currentUser, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
+		} else if !resourcesEqual(withoutOrgMemberStatus(user), withoutOrgMemberStatus(currentUser), []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id", "status"}) {
 			update = append(update, user)
 		} else {
 			skip = append(skip, user)
@@ -419,6 +481,35 @@ func (d *DiffComparer) compareUsers(importUsers, currentUsers []api.User, includ
 	}
 
 	return create, update, skip
+}
+
+// Each orgMembers item carries its own copy of the user's status.
+func withoutOrgMemberStatus(user api.User) api.User {
+	members, ok := user["orgMembers"].([]interface{})
+	if !ok {
+		return user
+	}
+	cleaned := make([]interface{}, 0, len(members))
+	for _, m := range members {
+		member, ok := m.(map[string]interface{})
+		if !ok {
+			cleaned = append(cleaned, m)
+			continue
+		}
+		c := make(map[string]interface{}, len(member))
+		for k, v := range member {
+			if k != "status" {
+				c[k] = v
+			}
+		}
+		cleaned = append(cleaned, c)
+	}
+	out := make(api.User, len(user))
+	for k, v := range user {
+		out[k] = v
+	}
+	out["orgMembers"] = cleaned
+	return out
 }
 
 // pagesEqual compares two pages for equality.

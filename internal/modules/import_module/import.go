@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -52,7 +54,7 @@ type Options struct {
 	IncludeResources              []string
 	ExcludeBlueprints             []string // deep: exclude blueprint schema + all its resources
 	ExcludeBlueprintSchema        []string // shallow: exclude only the blueprint schema, keep resources
-	UsersAsDisabled               bool     // import non-admin users as DISABLED after staging
+	UsersAsDisabled               bool     // import non-admin users as Disabled instead of Staged
 	Verbose                       bool
 	ShowPagesPipeline             bool
 	ProgressCallback              ProgressCallback
@@ -154,6 +156,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(data, diffResult, opts)
+		result.Warnings = append(result.Warnings, diffResult.Warnings...)
 		if streamEntities {
 			importer := NewImporter(m.client)
 			if opts.ProgressCallback != nil {
@@ -179,10 +182,11 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	if streamEntities {
 		importOpts.SkipEntities = true
 	}
-	result, err := importer.Import(ctx, data, importOpts)
+	result, err := importer.Import(ctx, data, diffResult, importOpts)
 	if err != nil {
 		return nil, fmt.Errorf("import failed: %w", err)
 	}
+	result.Warnings = append(result.Warnings, diffResult.Warnings...)
 	if streamEntities {
 		if err := importer.ImportEntitiesFromStream(ctx, opts.InputPath, opts, result, false); err != nil {
 			return nil, fmt.Errorf("streaming entity import failed: %w", err)
@@ -443,7 +447,8 @@ func (i *Importer) reportProgress(phase string, current, total int) {
 }
 
 // Import imports data to Port with proper dependency ordering.
-func (i *Importer) Import(ctx context.Context, data *export.Data, opts Options) (*Result, error) {
+// diff is the comparison data was filtered with; it says which users already exist.
+func (i *Importer) Import(ctx context.Context, data *export.Data, diff *DiffResult, opts Options) (*Result, error) {
 	// Set progress callback if provided
 	if opts.ProgressCallback != nil {
 		i.progress = opts.ProgressCallback
@@ -468,7 +473,7 @@ func (i *Importer) Import(ctx context.Context, data *export.Data, opts Options) 
 	}
 
 	// Import other resources concurrently (but with bounded concurrency)
-	if err := i.importOtherResources(ctx, data, opts, result); err != nil {
+	if err := i.importOtherResources(ctx, data, diff, opts, result); err != nil {
 		return nil, err
 	}
 
@@ -959,9 +964,7 @@ func (i *Importer) createOrUpdateBlueprint(ctx context.Context, bp api.Blueprint
 			if fetchErr != nil {
 				return false, false, fetchErr
 			}
-			for k, v := range sendBP {
-				existing[k] = v
-			}
+			MergeBlueprintInto(existing, sendBP)
 			existing = api.Blueprint(cleanSystemFields(map[string]interface{}(existing),
 				[]string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}))
 			updateErr = updater.Update(ctx, id, existing, BlueprintUpdatePUT)
@@ -975,39 +978,182 @@ func (i *Importer) createOrUpdateBlueprint(ctx context.Context, bp api.Blueprint
 	return false, false, err
 }
 
+// Merged item by item on update, so items that exist only in the target survive.
+var keyedBlueprintSections = map[string]bool{
+	"relations":             true,
+	"calculationProperties": true,
+	"mirrorProperties":      true,
+	"aggregationProperties": true,
+}
+
+// MergeBlueprintInto applies desired onto existing in place, keeping items that only existing has.
+func MergeBlueprintInto(existing, desired api.Blueprint) {
+	dropMovedItems(existing, desired)
+	_, optionalRelations := targetOnlyRequired(existing, desired)
+	for _, name := range optionalRelations {
+		relations := existing["relations"].(map[string]interface{})
+		relation := maps.Clone(relations[name].(map[string]interface{}))
+		relation["required"] = false
+		relations[name] = relation
+	}
+	for k, v := range desired {
+		switch {
+		case k == "schema":
+			existing[k] = mergeSchema(existing[k], v)
+		case keyedBlueprintSections[k]:
+			existing[k] = mergeKeyed(existing[k], v)
+		default:
+			existing[k] = v
+		}
+	}
+}
+
+var blueprintItemSections = []string{"schema", "relations", "calculationProperties", "mirrorProperties", "aggregationProperties"}
+
+func blueprintSectionItems(bp api.Blueprint, section string) map[string]interface{} {
+	if section == "schema" {
+		schema, _ := bp["schema"].(map[string]interface{})
+		props, _ := schema["properties"].(map[string]interface{})
+		return props
+	}
+	items, _ := bp[section].(map[string]interface{})
+	return items
+}
+
+// Port rejects an identifier used in two sections, so desired's section wins over the target's.
+func dropMovedItems(existing, desired api.Blueprint) {
+	definedIn := make(map[string]string)
+	for _, section := range blueprintItemSections {
+		for id := range blueprintSectionItems(desired, section) {
+			definedIn[id] = section
+		}
+	}
+	for _, section := range blueprintItemSections {
+		moved := func(id string) bool {
+			desiredSection, defined := definedIn[id]
+			return defined && desiredSection != section
+		}
+		items := blueprintSectionItems(existing, section)
+		if items == nil {
+			continue
+		}
+		if section != "schema" {
+			existing[section] = withoutKeys(items, moved)
+			continue
+		}
+		schema := maps.Clone(existing["schema"].(map[string]interface{}))
+		schema["properties"] = withoutKeys(items, moved)
+		if required, ok := schema["required"].([]interface{}); ok {
+			schema["required"] = slices.DeleteFunc(slices.Clone(required), func(r interface{}) bool {
+				name, ok := r.(string)
+				return ok && moved(name)
+			})
+		}
+		existing["schema"] = schema
+	}
+}
+
+func withoutKeys(items map[string]interface{}, drop func(string) bool) map[string]interface{} {
+	kept := make(map[string]interface{}, len(items))
+	for k, v := range items {
+		if !drop(k) {
+			kept[k] = v
+		}
+	}
+	return kept
+}
+
+func mergeKeyed(current, desired interface{}) interface{} {
+	if desired == nil {
+		return current
+	}
+	cur, curOK := current.(map[string]interface{})
+	des, desOK := desired.(map[string]interface{})
+	if !curOK || !desOK {
+		return desired
+	}
+	merged := make(map[string]interface{}, len(cur)+len(des))
+	for k, v := range cur {
+		merged[k] = v
+	}
+	for k, v := range des {
+		merged[k] = v
+	}
+	return merged
+}
+
+// The target's required list is not kept: see targetOnlyRequired.
+func mergeSchema(current, desired interface{}) interface{} {
+	if desired == nil {
+		return current
+	}
+	cur, curOK := current.(map[string]interface{})
+	des, desOK := desired.(map[string]interface{})
+	if !curOK || !desOK {
+		return desired
+	}
+	merged := maps.Clone(des)
+	if curProps, ok := cur["properties"]; ok {
+		merged["properties"] = mergeKeyed(curProps, des["properties"])
+	}
+	if _, ok := cur["required"]; ok && des["required"] == nil {
+		merged["required"] = []interface{}{}
+	}
+	return merged
+}
+
+// Items only the target requires become optional, because Port would reject the source's entities, which don't have them.
+func targetOnlyRequired(existing, desired api.Blueprint) (properties, relations []string) {
+	if _, ok := desired["schema"].(map[string]interface{}); ok {
+		schema, _ := existing["schema"].(map[string]interface{})
+		required, _ := schema["required"].([]interface{})
+		desiredProps := blueprintSectionItems(desired, "schema")
+		for _, r := range required {
+			if name, ok := r.(string); ok {
+				if _, defined := desiredProps[name]; !defined {
+					properties = append(properties, name)
+				}
+			}
+		}
+	}
+	id, _ := existing["identifier"].(string)
+	desiredRels := blueprintSectionItems(desired, "relations")
+	if len(desiredRels) == 0 || systemblueprints.IsKnown(id) {
+		return properties, nil
+	}
+	for name, relation := range blueprintSectionItems(existing, "relations") {
+		rel, _ := relation.(map[string]interface{})
+		if required, _ := rel["required"].(bool); !required {
+			continue
+		}
+		if _, defined := desiredRels[name]; !defined {
+			relations = append(relations, name)
+		}
+	}
+	return properties, relations
+}
+
 // updateBlueprintFieldsDirect updates a blueprint by merging in specific fields.
-// This fetches the existing blueprint and merges the new fields, properly handling
-// nested maps (like adding new properties to existing calculationProperties).
+// This fetches the existing blueprint and merges the new fields with MergeBlueprintInto.
 func (i *Importer) updateBlueprintFieldsDirect(ctx context.Context, id string, fields map[string]interface{}, result *Result, updater *BlueprintUpdater) error {
 	existing, err := i.client.GetBlueprint(ctx, id)
 	if err != nil {
 		return fmt.Errorf("failed to fetch blueprint: %w", err)
 	}
 
+	desired := make(api.Blueprint, len(fields))
 	for k, v := range fields {
-		if k == "relations" {
-			if newMap, ok := v.(map[string]interface{}); ok {
-				kept, ignored := systemblueprints.FilterManagedRelations(id, newMap)
-				i.recordRuleResultIgnoredRelations(ignored, result)
-				if len(kept) == 0 {
-					continue
-				}
-				v = kept
+		if relations, ok := v.(map[string]interface{}); ok && k == "relations" {
+			kept, ignored := systemblueprints.FilterManagedRelations(id, relations)
+			i.recordRuleResultIgnoredRelations(ignored, result)
+			if len(kept) == 0 {
+				continue
 			}
+			v = kept
 		}
-		if newMap, ok := v.(map[string]interface{}); ok {
-			if existingMap, ok := existing[k].(map[string]interface{}); ok {
-				for itemKey, itemVal := range newMap {
-					existingMap[itemKey] = itemVal
-				}
-				existing[k] = existingMap
-			} else {
-				existing[k] = v
-			}
-		} else {
-			existing[k] = v
-		}
+		desired[k] = v
 	}
+	MergeBlueprintInto(existing, desired)
 
 	existing = api.Blueprint(cleanSystemFields(map[string]interface{}(existing),
 		[]string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}))
@@ -1026,7 +1172,7 @@ func (i *Importer) updateBlueprintFieldsDirect(ctx context.Context, id string, f
 }
 
 // importOtherResources imports non-blueprint resources with bounded concurrency.
-func (i *Importer) importOtherResources(ctx context.Context, data *export.Data, opts Options, result *Result) error {
+func (i *Importer) importOtherResources(ctx context.Context, data *export.Data, diff *DiffResult, opts Options, result *Result) error {
 	// Import entities
 	if !opts.SkipEntities && shouldImport("entities", opts.IncludeResources) {
 		if err := i.ImportEntities(ctx, data.Entities, opts.IncludeRuleResults, result); err != nil {
@@ -1054,7 +1200,7 @@ func (i *Importer) importOtherResources(ctx context.Context, data *export.Data, 
 
 	// Import users
 	if !opts.SkipEntities && shouldImport("users", opts.IncludeResources) {
-		i.importUsers(ctx, data.Users, result, opts.UsersAsDisabled)
+		i.importUsers(ctx, diff.UsersToCreate, diff.UsersToUpdate, result, opts.UsersAsDisabled)
 	}
 
 	// Import integrations
@@ -1141,6 +1287,9 @@ func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, in
 			inheritedOwnershipSkipped++
 			continue
 		}
+		if blueprintID == "_user" {
+			entity = withoutUserStatus(entity)
+		}
 		filteredEntities = append(filteredEntities, entity)
 	}
 
@@ -1213,6 +1362,13 @@ func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, in
 	return nil
 }
 
+func (i *Importer) postEntityBulk(ctx context.Context, blueprintID string, entities []api.Entity, upsert bool) ([]api.BulkEntityError, error) {
+	if blueprintID == "_user" {
+		return i.client.CreateUserEntitiesBulk(ctx, entities, upsert)
+	}
+	return i.client.BulkUpsertEntities(ctx, blueprintID, entities, upsert)
+}
+
 // processBulkChunk sends one batch of entities for a single blueprint to the bulk endpoint.
 // When upsert=false, 409 conflicts are collected and retried with upsert=true.
 // result may be nil to skip created/updated counting (used in Phase 2 to avoid double-counting).
@@ -1229,7 +1385,7 @@ func (i *Importer) processBulkChunk(
 	processedCount *int,
 	progressMu *sync.Mutex,
 ) {
-	bulkErrs, err := i.client.BulkUpsertEntities(ctx, blueprintID, chunk, upsert)
+	bulkErrs, err := i.postEntityBulk(ctx, blueprintID, chunk, upsert)
 	if err != nil {
 		i.mu.Lock()
 		for _, e := range chunk {
@@ -1273,7 +1429,7 @@ func (i *Importer) processBulkChunk(
 
 	updated := 0
 	if len(conflicts) > 0 {
-		retryErrs, retryErr := i.client.BulkUpsertEntities(ctx, blueprintID, conflicts, true)
+		retryErrs, retryErr := i.postEntityBulk(ctx, blueprintID, conflicts, true)
 		if retryErr != nil {
 			i.mu.Lock()
 			for _, e := range conflicts {
@@ -1523,18 +1679,19 @@ func (i *Importer) importTeams(ctx context.Context, teams []api.Team, result *Re
 const UserBatchSize = 20
 
 // UserStatusForCreate returns the status to set when creating a new user entity.
+// Values must match the _user blueprint's status enum.
 func UserStatusForCreate(user api.User, usersAsDisabled bool) string {
 	if usersAsDisabled {
 		userType, _ := user["type"].(string)
 		if userType != "ADMIN" {
-			return "DISABLED"
+			return "Disabled"
 		}
 	}
-	return "STAGED"
+	return "Staged"
 }
 
 // UserToEntity converts a User API response to a _user blueprint entity payload.
-// Pass statusOverride="" to keep the source status (used for updates).
+// Pass statusOverride="" for updates: sending a status can trigger an invitation email.
 func UserToEntity(user api.User, statusOverride string) api.Entity {
 	email, _ := user["email"].(string)
 	firstName, _ := user["firstName"].(string)
@@ -1552,6 +1709,8 @@ func UserToEntity(user api.User, statusOverride string) api.Entity {
 	}
 	if statusOverride != "" {
 		props["status"] = statusOverride
+	} else {
+		delete(props, "status")
 	}
 
 	title := strings.TrimSpace(firstName + " " + lastName)
@@ -1565,30 +1724,68 @@ func UserToEntity(user api.User, statusOverride string) api.Entity {
 	}
 }
 
+// Sending a status could activate or invite the user; Port assigns or keeps it when omitted.
+func withoutUserStatus(entity api.Entity) api.Entity {
+	props, ok := entity["properties"].(map[string]interface{})
+	if !ok {
+		return entity
+	}
+	stripped := make(api.Entity, len(entity))
+	for k, v := range entity {
+		stripped[k] = v
+	}
+	cleanProps := make(map[string]interface{}, len(props))
+	for k, v := range props {
+		if k != "status" {
+			cleanProps[k] = v
+		}
+	}
+	stripped["properties"] = cleanProps
+	return stripped
+}
+
 // importUsers imports users as _user blueprint entities.
-// New users are created with STAGED status (or DISABLED for non-admins when usersAsDisabled is true).
-// Existing users are updated with source data as-is.
-func (i *Importer) importUsers(ctx context.Context, users []api.User, result *Result, usersAsDisabled bool) {
+// New users are created with Staged status (or Disabled for non-admins when usersAsDisabled is true).
+// Existing users are updated with source data but keep their status in the target.
+// toCreate must hold only users missing from the target: Port applies a create request's status even when it answers 409.
+func (i *Importer) importUsers(ctx context.Context, toCreate, toUpdate []api.User, result *Result, usersAsDisabled bool) {
 	// Index by email for conflict resolution
-	byEmail := make(map[string]api.User, len(users))
-	for _, u := range users {
+	byEmail := make(map[string]api.User, len(toCreate))
+	for _, u := range toCreate {
 		if email, ok := u["email"].(string); ok && email != "" {
 			byEmail[email] = u
 		}
 	}
 
-	for start := 0; start < len(users); start += UserBatchSize {
-		end := start + UserBatchSize
-		if end > len(users) {
-			end = len(users)
+	for start := 0; start < len(toUpdate); start += UserBatchSize {
+		end := min(start+UserBatchSize, len(toUpdate))
+		entities := make([]api.Entity, 0, end-start)
+		for _, u := range toUpdate[start:end] {
+			entities = append(entities, UserToEntity(u, ""))
 		}
-		batch := users[start:end]
+		updateErrs, updateErr := i.client.CreateUserEntitiesBulk(ctx, entities, true)
+		i.mu.Lock()
+		if updateErr != nil {
+			for _, e := range entities {
+				if email, ok := e["identifier"].(string); ok {
+					i.errors.Add(updateErr, "user", email)
+				}
+			}
+		} else {
+			result.UsersUpdated += len(entities) - len(updateErrs)
+			for _, be := range updateErrs {
+				i.errors.Add(fmt.Errorf("%s: %s", be.Error, be.Message), "user", be.Identifier)
+			}
+		}
+		i.mu.Unlock()
+	}
+
+	for start := 0; start < len(toCreate); start += UserBatchSize {
+		end := min(start+UserBatchSize, len(toCreate))
+		batch := toCreate[start:end]
 
 		entities := make([]api.Entity, 0, len(batch))
 		for _, u := range batch {
-			if email, ok := u["email"].(string); !ok || email == "" {
-				continue
-			}
 			status := UserStatusForCreate(u, usersAsDisabled)
 			entities = append(entities, UserToEntity(u, status))
 		}
@@ -1612,7 +1809,7 @@ func (i *Importer) importUsers(ctx context.Context, users []api.User, result *Re
 		result.UsersCreated += len(entities) - len(errs)
 		i.mu.Unlock()
 
-		// Collect conflicting users and re-POST with upsert=true, source data as-is
+		// Users created since the comparison conflict: re-POST them with upsert=true, without status
 		var conflictEntities []api.Entity
 		var nonConflictErrs []api.BulkEntityError
 		for _, be := range errs {

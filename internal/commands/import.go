@@ -456,7 +456,7 @@ Use --include to selectively import specific resource types.`,
 	importCmd.Flags().StringVar(&outputFormat, "output-format", "text", "Output format: text or json")
 	importCmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Show detailed error information with categorization")
 	importCmd.Flags().BoolVar(&showPagesPipeline, "show-pages-pipeline", false, "Show the planned sidebar pages/folders pipeline before execution and include the pipeline used in the output")
-	importCmd.Flags().BoolVar(&usersAsDisabled, "users-as-disabled", false, "Import non-admin users as DISABLED (admin users are imported normally)")
+	importCmd.Flags().BoolVar(&usersAsDisabled, "users-as-disabled", false, "Create new non-admin users as Disabled instead of Staged (admin users are created as Staged)")
 	importCmd.Flags().IntVar(&maxErrors, "max-errors", defaultMaxErrors, "Maximum number of errors to show in text output (-1 hides errors, 0 shows all)")
 	importCmd.Flags().StringArrayVar(&onError, "on-error", nil, "Handle a Port API error type (repeatable, e.g. forbidden_format_change=ignore-property or forbidden_format_change=recreate-property)")
 

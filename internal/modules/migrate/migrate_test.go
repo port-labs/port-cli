@@ -1949,6 +1949,7 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 	type capturedReq struct {
 		entities []map[string]interface{}
 		upsert   string
+		merge    string
 	}
 	var mu sync.Mutex
 	var requests []capturedReq
@@ -1964,7 +1965,7 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 				}
 				json.NewDecoder(r.Body).Decode(&payload)
 				mu.Lock()
-				requests = append(requests, capturedReq{entities: payload.Entities, upsert: r.URL.Query().Get("upsert")})
+				requests = append(requests, capturedReq{entities: payload.Entities, upsert: r.URL.Query().Get("upsert"), merge: r.URL.Query().Get("merge")})
 				mu.Unlock()
 				json.NewEncoder(w).Encode(map[string]interface{}{"errors": []interface{}{}})
 				return
@@ -1982,7 +1983,7 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 	}
 
 	alice := api.User{"email": "alice@example.com", "type": "MEMBER"}
-	bob := api.User{"email": "bob@example.com", "type": "ADMIN"}
+	bob := api.User{"email": "bob@example.com", "type": "ADMIN", "status": "ACTIVE"}
 
 	data := &export.Data{
 		Blueprints:           []api.Blueprint{},
@@ -2019,8 +2020,23 @@ func TestImportToTarget_UsersCreated(t *testing.T) {
 	if requests[0].upsert != "false" {
 		t.Errorf("create call: expected upsert=false, got %q", requests[0].upsert)
 	}
-	if requests[1].upsert != "true" {
-		t.Errorf("update call: expected upsert=true, got %q", requests[1].upsert)
+	if requests[1].upsert != "true" || requests[1].merge != "true" {
+		t.Errorf("update call: expected upsert=true&merge=true, got upsert=%q merge=%q", requests[1].upsert, requests[1].merge)
+	}
+	userStatus := func(e map[string]interface{}) (interface{}, bool) {
+		props, _ := e["properties"].(map[string]interface{})
+		status, sent := props["status"]
+		return status, sent
+	}
+	for _, e := range requests[0].entities {
+		if status, _ := userStatus(e); status != "Staged" {
+			t.Errorf("new user %v: expected status Staged, got %v", e["identifier"], status)
+		}
+	}
+	for _, e := range requests[1].entities {
+		if status, sent := userStatus(e); sent {
+			t.Errorf("existing user %v must not have status sent, got %v", e["identifier"], status)
+		}
 	}
 }
 
@@ -2090,11 +2106,11 @@ func TestImportToTarget_UsersAsDisabled(t *testing.T) {
 		statusByEmail[email] = status
 	}
 
-	if statusByEmail["alice@example.com"] != "DISABLED" {
-		t.Errorf("alice (MEMBER) usersAsDisabled=true: status = %q; want DISABLED", statusByEmail["alice@example.com"])
+	if statusByEmail["alice@example.com"] != "Disabled" {
+		t.Errorf("alice (MEMBER) usersAsDisabled=true: status = %q; want Disabled", statusByEmail["alice@example.com"])
 	}
-	if statusByEmail["carol@example.com"] != "STAGED" {
-		t.Errorf("carol (ADMIN) usersAsDisabled=true: status = %q; want STAGED", statusByEmail["carol@example.com"])
+	if statusByEmail["carol@example.com"] != "Staged" {
+		t.Errorf("carol (ADMIN) usersAsDisabled=true: status = %q; want Staged", statusByEmail["carol@example.com"])
 	}
 }
 
@@ -2299,5 +2315,123 @@ func TestExportFromSource_AutomationsIncludeOnlyAutomationTriggers(t *testing.T)
 	}
 	if len(data.Actions) != 1 || data.Actions[0]["identifier"] != "ttl-expire" {
 		t.Fatalf("expected only automation action, got %#v", data.Actions)
+	}
+}
+
+func TestImportToTarget_BlueprintUpdateKeepsTargetOnlyItems(t *testing.T) {
+	keyedSections := []string{"relations", "calculationProperties", "mirrorProperties", "aggregationProperties"}
+	// Port requires an identifier to be unique across a blueprint's sections.
+	section := func(prefix, name string) map[string]interface{} {
+		return map[string]interface{}{
+			prefix + "_only_" + name: map[string]interface{}{"title": prefix},
+			"shared_" + name:         map[string]interface{}{"title": prefix},
+		}
+	}
+
+	var mu sync.Mutex
+	stored := map[string]interface{}{
+		"identifier": "service",
+		"schema": map[string]interface{}{"properties": map[string]interface{}{
+			"size":        map[string]interface{}{"type": "number"},
+			"target_only": map[string]interface{}{"type": "string"},
+		}},
+	}
+	source := api.Blueprint{
+		"identifier": "service",
+		"schema":     map[string]interface{}{"properties": map[string]interface{}{"size": map[string]interface{}{"type": "string"}}},
+	}
+	for _, name := range keyedSections {
+		stored[name] = section("target", name)
+		source[name] = section("source", name)
+	}
+	source["relations"] = map[string]interface{}{
+		"source_only_relations": map[string]interface{}{"title": "source", "target": "service"},
+		"shared_relations":      map[string]interface{}{"title": "source", "target": "service"},
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints/service":
+			mu.Lock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": stored})
+			mu.Unlock()
+		case r.Method == http.MethodPut && r.URL.Path == "/blueprints/service":
+			var body map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode PUT body: %v", err)
+			}
+			mu.Lock()
+			stored = body
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": body})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	m := &Module{
+		targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL}),
+	}
+	data := &export.Data{
+		Blueprints:           []api.Blueprint{source},
+		BlueprintPermissions: map[string]api.Permissions{},
+		ActionPermissions:    map[string]api.Permissions{},
+		PagePermissions:      map[string]api.Permissions{},
+	}
+	result, err := m.importToTarget(context.Background(), data, &import_module.DiffResult{BlueprintsToUpdate: []api.Blueprint{source}}, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Errors) != 0 {
+		t.Fatalf("expected no errors, got %v", result.Errors)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	schema, _ := stored["schema"].(map[string]interface{})
+	props, _ := schema["properties"].(map[string]interface{})
+	if size, _ := props["size"].(map[string]interface{}); size["type"] != "string" || props["target_only"] == nil {
+		t.Errorf("expected migrated size and the target-only property, got %v", props)
+	}
+	for _, name := range keyedSections {
+		items, _ := stored[name].(map[string]interface{})
+		shared, _ := items["shared_"+name].(map[string]interface{})
+		if items["source_only_"+name] == nil || items["target_only_"+name] == nil || shared["title"] != "source" {
+			t.Errorf("%s: expected source and target-only items with the source winning on conflict, got %v", name, items)
+		}
+	}
+}
+
+func TestExecute_DryRunWarnsWhenTargetOnlyRequiredPropertyBecomesOptional(t *testing.T) {
+	newOrg := func(schema map[string]interface{}) *api.Client {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth/access_token":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			case "/blueprints":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service", "schema": schema}}})
+			default:
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+			}
+		}))
+		t.Cleanup(server.Close)
+		return api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	}
+	m := &Module{
+		sourceClient: newOrg(map[string]interface{}{"properties": map[string]interface{}{}}),
+		targetClient: newOrg(map[string]interface{}{
+			"properties": map[string]interface{}{"target_only": map[string]interface{}{"type": "string"}},
+			"required":   []interface{}{"target_only"},
+		}),
+	}
+	result, err := m.Execute(context.Background(), Options{DryRun: true, IncludeResources: []string{"blueprints"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "target_only") {
+		t.Errorf("expected one warning naming target_only, got %v", result.Warnings)
 	}
 }
