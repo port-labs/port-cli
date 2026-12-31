@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -167,7 +169,7 @@ func TestProcessEntityFile_QueuesOnlyEntitiesWithOptionalRelations(t *testing.T)
 	}
 	var calls []bulkCall
 	importer := NewImporter(bulkRecordingServer(t, nil, &calls))
-	phase := &entityPhase{progress: &phaseProgress{name: "Test", total: 3}, result: &Result{}, required: map[string]string{"owner": "team"}, queue: newRelationQueue()}
+	phase := &entityPhase{progress: &phaseProgress{name: "Test", total: 3}, result: &Result{}, required: map[string]map[string]string{"svc": {"owner": "team"}}, queue: newRelationQueue()}
 
 	if err := importer.processEntityFile(context.Background(), "svc", path, nil, phase); err != nil {
 		t.Fatalf("processEntityFile: %v", err)
@@ -300,13 +302,14 @@ func TestImportEntitiesFromStream_RelationOrdering(t *testing.T) {
 	}
 }
 
-// entityStore behaves like Port: creating an existing entity answers 409 and leaves it unchanged, an upsert replaces it.
+// entityStore behaves like Port: creating an existing entity answers 409 and leaves it unchanged, an upsert replaces it unless it merges.
 type entityStore struct {
 	mu       sync.Mutex
 	entities map[string]map[string]interface{}
 	writes   map[string]int
 	onWrite  func(blueprint string)
 	reject   map[string]bool
+	missing  string // relations to this entity are rejected
 }
 
 func (s *entityStore) client(t *testing.T, blueprints []map[string]interface{}) *api.Client {
@@ -341,6 +344,20 @@ func (s *entityStore) client(t *testing.T, blueprints []map[string]interface{}) 
 					failures = append(failures, map[string]interface{}{"identifier": id, "statusCode": 422, "message": "rejected"})
 					continue
 				}
+				relations, _ := e["relations"].(map[string]interface{})
+				if slices.Contains(slices.Collect(maps.Values(relations)), interface{}(s.missing)) && s.missing != "" {
+					failures = append(failures, map[string]interface{}{"identifier": id, "statusCode": 404, "message": s.missing + " does not exist"})
+					continue
+				}
+				if exists && r.URL.Query().Get("merge") == "true" {
+					merged := maps.Clone(s.entities[id])
+					oldRelations, _ := merged["relations"].(map[string]interface{})
+					mergedRelations := maps.Clone(oldRelations)
+					maps.Copy(mergedRelations, relations)
+					maps.Copy(merged, e)
+					merged["relations"] = mergedRelations
+					e = merged
+				}
 				s.entities[id] = e
 				s.writes[id]++
 			}
@@ -360,6 +377,7 @@ func TestImportEntities_ExistingEntityKeepsRelationsUntilUpdated(t *testing.T) {
 	const content = `{"entities": [
     {"identifier":"a-old","blueprint":"a","title":"New","relations":{"b":"b-new"}},
     {"identifier":"a-rejected","blueprint":"a","title":"New","relations":{"b":"b-new"}},
+    {"identifier":"a-missing","blueprint":"a","title":"New","relations":{"b":"b-gone"}},
     {"identifier":"a-new","blueprint":"a","relations":{"b":"b-new"}},
     {"identifier":"a-plain","blueprint":"a","title":"New"},
     {"identifier":"b-new","blueprint":"b"}
@@ -389,9 +407,11 @@ func TestImportEntities_ExistingEntityKeepsRelationsUntilUpdated(t *testing.T) {
 				entities: map[string]map[string]interface{}{
 					"a-old":      {"identifier": "a-old", "relations": oldRelations()},
 					"a-rejected": {"identifier": "a-rejected", "relations": oldRelations()},
+					"a-missing":  {"identifier": "a-missing", "relations": oldRelations()},
 					"a-plain":    {"identifier": "a-plain"},
 				},
-				reject: map[string]bool{"a-rejected": true},
+				reject:  map[string]bool{"a-rejected": true},
+				missing: "b-gone",
 			}
 			store.onWrite = func(string) {
 				if store.entities["a-old"]["relations"] == nil {
@@ -413,11 +433,15 @@ func TestImportEntities_ExistingEntityKeepsRelationsUntilUpdated(t *testing.T) {
 			if !reflect.DeepEqual(store.entities["a-rejected"]["relations"], oldRelations()) {
 				t.Errorf("expected the rejected entity to stay as it was, got %v", store.entities["a-rejected"])
 			}
-			if result.EntitiesCreated != 2 || result.EntitiesUpdated != 2 {
-				t.Errorf("created=%d updated=%d; want 2 and 2 (a-rejected must not count)", result.EntitiesCreated, result.EntitiesUpdated)
+			if got := store.entities["a-missing"]; got["title"] != "New" || !reflect.DeepEqual(got["relations"], oldRelations()) {
+				t.Errorf("expected a missing related entity to cost only the relations, got %v", got)
 			}
-			if errs := importer.CollectedErrors(); len(errs) != 1 || !strings.Contains(errs[0], "a-rejected") {
-				t.Errorf("expected one error for a-rejected, got %v", errs)
+			if result.EntitiesCreated != 2 || result.EntitiesUpdated != 3 {
+				t.Errorf("created=%d updated=%d; want 2 and 3 (a-rejected must not count)", result.EntitiesCreated, result.EntitiesUpdated)
+			}
+			errs := strings.Join(importer.CollectedErrors(), "\n")
+			if len(importer.CollectedErrors()) != 2 || !strings.Contains(errs, "a-rejected") || !strings.Contains(errs, "updated without its relations: b-gone does not exist") {
+				t.Errorf("expected one error each for a-rejected and a-missing, got %v", errs)
 			}
 		})
 	}

@@ -870,10 +870,19 @@ func (c *Client) CreateUserEntitiesBulk(ctx context.Context, entities []Entity, 
 // BulkUpsertEntities upserts up to 20 entities for any blueprint in one call.
 // Set upsert=true to overwrite existing entities; false returns 409 errors for conflicts.
 func (c *Client) BulkUpsertEntities(ctx context.Context, blueprintID string, entities []Entity, upsert bool) ([]BulkEntityError, error) {
+	return c.postEntitiesBulk(ctx, blueprintID, entities, fmt.Sprintf("upsert=%t", upsert))
+}
+
+// BulkMergeEntities updates up to 20 entities in one call, keeping the properties and relations that are not sent.
+func (c *Client) BulkMergeEntities(ctx context.Context, blueprintID string, entities []Entity) ([]BulkEntityError, error) {
+	return c.postEntitiesBulk(ctx, blueprintID, entities, "upsert=true&merge=true")
+}
+
+func (c *Client) postEntitiesBulk(ctx context.Context, blueprintID string, entities []Entity, query string) ([]BulkEntityError, error) {
 	payload := map[string]interface{}{
 		"entities": entities,
 	}
-	path := fmt.Sprintf("/blueprints/%s/entities/bulk?upsert=%t", blueprintID, upsert)
+	path := fmt.Sprintf("/blueprints/%s/entities/bulk?%s", blueprintID, query)
 	resp, err := c.request(ctx, "POST", path, payload, nil)
 	if err != nil {
 		return nil, err

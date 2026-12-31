@@ -539,11 +539,11 @@ func (i *Importer) importBlueprintEntities(
 	phase := &entityPhase{
 		progress: &phaseProgress{name: "Entities Phase 1", total: changedCount},
 		result:   result,
-		required: importCtx.RequiredRelations[blueprintID],
+		required: importCtx.RequiredRelations,
 		queue:    newRelationQueue(),
 	}
 	i.reportProgress(phase.progress.name, 0, changedCount)
-	createErr := forEachCreateLevel(blueprintID, phase.required, func(yield func(api.Entity) error) error {
+	createErr := forEachCreateLevel(blueprintID, importCtx.RequiredRelations[blueprintID], func(yield func(api.Entity) error) error {
 		return forEachPartitionEntity(ctx, changedPath, yield)
 	}, func(level map[string]bool) error {
 		return i.processEntityFile(ctx, blueprintID, changedPath, level, phase)
@@ -569,7 +569,7 @@ func (i *Importer) importBlueprintEntities(
 		return errors.Join(
 			queueErr,
 			i.processEntityFile(ctx, blueprintID, created.path, nil, &entityPhase{progress: progress}),
-			i.processEntityFile(ctx, blueprintID, existing.path, nil, &entityPhase{progress: progress, result: result}),
+			i.processEntityFile(ctx, blueprintID, existing.path, nil, &entityPhase{progress: progress, result: result, required: importCtx.RequiredRelations}),
 		)
 	}, createErr
 }

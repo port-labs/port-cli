@@ -3,6 +3,7 @@ package import_module
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -1298,10 +1299,10 @@ func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, in
 		phase := &entityPhase{
 			progress: createProgress,
 			result:   result,
-			required: requiredRelations[blueprintID],
+			required: requiredRelations,
 			queue:    newRelationQueue(),
 		}
-		err := forEachCreateLevel(blueprintID, phase.required, func(yield func(api.Entity) error) error {
+		err := forEachCreateLevel(blueprintID, requiredRelations[blueprintID], func(yield func(api.Entity) error) error {
 			for _, entity := range bpEntities {
 				if err := yield(entity); err != nil {
 					return err
@@ -1337,7 +1338,7 @@ func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, in
 		i.reportProgress(progress.name, 0, relationTotal)
 		// Created entities were counted in Phase 1.
 		i.bulkUpsertEntities(ctx, created, &entityPhase{progress: progress})
-		i.bulkUpsertEntities(ctx, existing, &entityPhase{progress: progress, result: result})
+		i.bulkUpsertEntities(ctx, existing, &entityPhase{progress: progress, result: result, required: requiredRelations})
 	}
 
 	return nil
@@ -1397,14 +1398,15 @@ func (q *relationQueue) addExisting(entityID string) {
 // entityPhase is one pass over entities: the create phase when queue is set, otherwise the relation phase.
 type entityPhase struct {
 	progress *phaseProgress
-	result   *Result // nil when the entities were already counted
-	required map[string]string
+	result   *Result                      // nil when the entities were already counted
+	required map[string]map[string]string // blueprint -> required relation -> target
 	queue    *relationQueue
 }
 
 // processBulkChunk sends one batch of entities for a single blueprint to the bulk endpoint.
 // In the create phase, entities that already exist (409) are updated right away, or queued for
 // the relation phase when they have optional relations: updating them without would remove those.
+// In the relation phase, existing entities that Port rejects are updated without their optional relations.
 func (i *Importer) processBulkChunk(ctx context.Context, blueprintID string, chunk []api.Entity, phase *entityPhase) {
 	defer i.advance(phase.progress, len(chunk))
 
@@ -1413,7 +1415,7 @@ func (i *Importer) processBulkChunk(ctx context.Context, blueprintID string, chu
 	if creating {
 		payload = make([]api.Entity, len(chunk))
 		for idx, entity := range chunk {
-			payload[idx] = stripOptionalRelations(entity, phase.required)
+			payload[idx] = stripOptionalRelations(entity, phase.required[blueprintID])
 		}
 	}
 	errByID, ok := i.sendEntityBulk(ctx, blueprintID, payload, !creating)
@@ -1422,11 +1424,11 @@ func (i *Importer) processBulkChunk(ctx context.Context, blueprintID string, chu
 	}
 
 	created, updated := 0, 0
-	var conflicts []api.Entity
+	var conflicts, rejected []api.Entity
 	for idx, entity := range chunk {
 		id, _ := entity["identifier"].(string)
 		bulkErr, failed := errByID[id]
-		needsRelations := creating && hasOptionalRelations(entity, phase.required)
+		needsRelations := creating && hasOptionalRelations(entity, phase.required[blueprintID])
 		switch {
 		case !failed && !creating:
 			updated++
@@ -1435,6 +1437,8 @@ func (i *Importer) processBulkChunk(ctx context.Context, blueprintID string, chu
 			if needsRelations {
 				phase.queue.addCreated(id)
 			}
+		case !creating && phase.result != nil:
+			rejected = append(rejected, entity)
 		case !creating || int(bulkErr.StatusCode) != 409:
 			i.addEntityError(fmt.Errorf("%s", bulkErr.Message), id)
 		case needsRelations:
@@ -1457,12 +1461,42 @@ func (i *Importer) processBulkChunk(ctx context.Context, blueprintID string, chu
 		}
 	}
 
+	if len(rejected) > 0 {
+		updated += i.updateWithoutOptionalRelations(ctx, blueprintID, rejected, phase.required[blueprintID], errByID)
+	}
+
 	if phase.result != nil {
 		i.mu.Lock()
 		phase.result.EntitiesCreated += created
 		phase.result.EntitiesUpdated += updated
 		i.mu.Unlock()
 	}
+}
+
+// updateWithoutOptionalRelations saves the other changes of rejected entities, still reports why Port
+// rejected them, and returns how many it updated.
+func (i *Importer) updateWithoutOptionalRelations(ctx context.Context, blueprintID string, entities []api.Entity, required map[string]string, rejections map[string]api.BulkEntityError) int {
+	payload := make([]api.Entity, len(entities))
+	for idx, entity := range entities {
+		payload[idx] = stripOptionalRelations(entity, required)
+	}
+	bulkErrs, err := i.client.BulkMergeEntities(ctx, blueprintID, payload)
+	failed := make(map[string]bool, len(bulkErrs))
+	for _, bulkErr := range bulkErrs {
+		failed[bulkErr.Identifier] = true
+	}
+
+	updated := 0
+	for _, entity := range entities {
+		id, _ := entity["identifier"].(string)
+		message := rejections[id].Message
+		if err == nil && !failed[id] {
+			updated++
+			message = "updated without its relations: " + message
+		}
+		i.addEntityError(errors.New(message), id)
+	}
+	return updated
 }
 
 // sendEntityBulk returns the per-entity errors, or false when the whole request failed.
