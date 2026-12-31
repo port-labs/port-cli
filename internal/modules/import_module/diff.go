@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/port-labs/port-cli/internal/api"
@@ -46,6 +47,7 @@ type DiffResult struct {
 	BlueprintPermissions []PermissionsChange
 	ActionPermissions    []PermissionsChange
 	PagePermissions      []PermissionsChange
+	Warnings             []ValidationWarning
 }
 
 // DiffComparer compares import data with current organization state.
@@ -77,7 +79,15 @@ func (d *DiffComparer) Compare(ctx context.Context, importData *export.Data, opt
 	result.ActionsToCreate, result.ActionsToUpdate, result.ActionsToSkip = d.compareActions(importData.Actions, currentData.Actions, opts.IncludeResources)
 	result.TeamsToCreate, result.TeamsToUpdate, result.TeamsToSkip = d.compareTeams(importData.Teams, currentData.Teams, opts.IncludeResources)
 	result.UsersToCreate, result.UsersToUpdate, result.UsersToSkip = d.compareUsers(importData.Users, currentData.Users, opts.IncludeResources)
-	result.PagesToCreate, result.PagesToUpdate, result.PagesToSkip = d.comparePages(importData.Pages, currentData.Pages, opts.IncludeResources)
+	newBlueprints := make(map[string]bool, len(result.BlueprintsToCreate))
+	for _, bp := range result.BlueprintsToCreate {
+		if id, ok := bp["identifier"].(string); ok {
+			newBlueprints[id] = true
+		}
+	}
+	var pageWarnings []ValidationWarning
+	result.PagesToCreate, result.PagesToUpdate, result.PagesToSkip, pageWarnings = d.comparePages(importData.Pages, currentData.Pages, opts.IncludeResources, newBlueprints, opts.ExcludeBlueprints)
+	result.Warnings = append(result.Warnings, pageWarnings...)
 	result.IntegrationsToUpdate, result.IntegrationsToSkip = d.compareIntegrations(importData.Integrations, currentData.Integrations, opts.IncludeResources)
 
 	// Compare permissions when included (or when no --include filter is set)
@@ -450,10 +460,107 @@ func pagesEqual(importPage, currentPage api.Page) bool {
 	return resourcesEqual(map[string]interface{}(importPage), map[string]interface{}(currentPage), exclude)
 }
 
+var widgetMetaFields = map[string]bool{
+	"id": true, "createdAt": true, "createdBy": true, "updatedAt": true, "updatedBy": true,
+}
+
+// Array order is kept except in hiddenQuery, which Port stores in its own order.
+func stripWidgetMeta(v interface{}) interface{} {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(val))
+		for k, item := range val {
+			if widgetMetaFields[k] {
+				continue
+			}
+			if widgets, ok := val["widgets"].([]interface{}); ok && k == "layout" {
+				item = layoutByPosition(item, widgets)
+			}
+			if hidden, ok := item.([]interface{}); ok && k == "hiddenQuery" {
+				out[k] = sortedStrings(hidden)
+				continue
+			}
+			out[k] = stripWidgetMeta(item)
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(val))
+		for i, item := range val {
+			out[i] = stripWidgetMeta(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// A layout refers to widgets by id, which differs between organizations, so the widget's position is compared.
+func layoutByPosition(layout interface{}, widgets []interface{}) interface{} {
+	position := make(map[string]int, len(widgets))
+	for i, w := range widgets {
+		widget, _ := w.(map[string]interface{})
+		if id, ok := widget["id"].(string); ok {
+			position[id] = i
+		}
+	}
+	var replace func(v interface{}) interface{}
+	replace = func(v interface{}) interface{} {
+		switch val := v.(type) {
+		case map[string]interface{}:
+			out := make(map[string]interface{}, len(val)+1)
+			for k, item := range val {
+				out[k] = replace(item)
+			}
+			if id, ok := val["id"].(string); ok {
+				if i, known := position[id]; known {
+					out["widgetPosition"] = i
+				}
+			}
+			return out
+		case []interface{}:
+			out := make([]interface{}, len(val))
+			for i, item := range val {
+				out[i] = replace(item)
+			}
+			return out
+		default:
+			return v
+		}
+	}
+	return replace(layout)
+}
+
+func widgetsEqual(a, b interface{}) bool {
+	if a == nil {
+		a = []interface{}{}
+	}
+	if b == nil {
+		b = []interface{}{}
+	}
+	return reflect.DeepEqual(stripWidgetMeta(a), stripWidgetMeta(b))
+}
+
+func sortedStrings(items []interface{}) []interface{} {
+	strs := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return items
+		}
+		strs = append(strs, s)
+	}
+	sort.Strings(strs)
+	out := make([]interface{}, len(strs))
+	for i, s := range strs {
+		out[i] = s
+	}
+	return out
+}
+
 // comparePages compares import pages with current pages.
-func (d *DiffComparer) comparePages(importPages, currentPages []api.Page, includeResources []string) (create, update, skip []api.Page) {
+func (d *DiffComparer) comparePages(importPages, currentPages []api.Page, includeResources []string, newBlueprints map[string]bool, excludedBlueprints []string) (create, update, skip []api.Page, warnings []ValidationWarning) {
 	if !shouldImport("pages", includeResources) {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	currentMap := make(map[string]api.Page)
@@ -469,14 +576,30 @@ func (d *DiffComparer) comparePages(importPages, currentPages []api.Page, includ
 			continue
 		}
 
-		// Skip protected pages — these are Port system pages (e.g. $run) that are
-		// org-specific and cannot be meaningfully migrated between organizations.
+		currentPage, exists := currentMap[identifier]
+
+		// Port generates protected pages, so they can't be created, but their widgets can be customized.
 		if protected, _ := page["protected"].(bool); protected {
-			skip = append(skip, page)
+			blueprint, _ := page["blueprint"].(string)
+			if blueprint != "" && slices.Contains(excludedBlueprints, blueprint) {
+				skip = append(skip, page)
+			} else if !exists && newBlueprints[blueprint] {
+				update = append(update, page)
+			} else if exists && !widgetsEqual(page["widgets"], currentPage["widgets"]) {
+				update = append(update, page)
+			} else {
+				if !exists {
+					warnings = append(warnings, ValidationWarning{
+						Type:    "protected_resource",
+						Message: fmt.Sprintf("Protected page %s does not exist in the target and Port cannot create it; its widgets were not migrated", identifier),
+						Details: []string{identifier},
+					})
+				}
+				skip = append(skip, page)
+			}
 			continue
 		}
 
-		currentPage, exists := currentMap[identifier]
 		if !exists {
 			create = append(create, page)
 		} else if !pagesEqual(page, currentPage) {
@@ -486,7 +609,7 @@ func (d *DiffComparer) comparePages(importPages, currentPages []api.Page, includ
 		}
 	}
 
-	return create, update, skip
+	return create, update, skip, warnings
 }
 
 // compareIntegrations compares import integrations with current integrations.

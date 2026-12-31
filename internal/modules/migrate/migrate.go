@@ -183,6 +183,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(diffResult)
+		addDiffWarnings(result, diffResult)
 		if streamEntities {
 			if err := m.migrateEntities(ctx, entityBlueprints, opts, result, true, cachedMatchedEntities); err != nil {
 				markMigrationStopped(result, diffResult, err)
@@ -197,6 +198,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to import to target: %w", err)
 	}
+	addDiffWarnings(result, diffResult)
 	if streamEntities {
 		if err := m.migrateEntities(ctx, entityBlueprints, opts, result, false, cachedMatchedEntities); err != nil {
 			markMigrationStopped(result, diffResult, err)
@@ -213,6 +215,12 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	}
 	result.DiffResult = diffResult
 	return result, nil
+}
+
+func addDiffWarnings(result *Result, diffResult *import_module.DiffResult) {
+	for _, w := range diffResult.Warnings {
+		result.Warnings = append(result.Warnings, w.Message)
+	}
 }
 
 func markMigrationStopped(result *Result, diffResult *import_module.DiffResult, err error) {
@@ -1694,16 +1702,28 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 						result.PagesUpdated++
 						mu.Unlock()
 					}
+					addPageWarning := func(message string) {
+						mu.Lock()
+						result.Warnings = append(result.Warnings, message)
+						mu.Unlock()
+					}
+					addPageUpdateError := func(err error) {
+						if !import_module.IsPageLayoutManagedError(err) {
+							addPageError(err)
+							return
+						}
+						addPageWarning(fmt.Sprintf("Page %s layout is managed by Port; only table filters can be changed", pageID))
+					}
 					updateExistingPage := func() {
-						cleanedPage := import_module.CleanPageForUpdate(apiPage)
-						noNavPage := import_module.CleanPageForUpdateNoNav(apiPage)
+						cleanedPage := import_module.ProtectedPageWidgetsOnly(apiPage, import_module.CleanPageForUpdate(apiPage))
+						noNavPage := import_module.ProtectedPageWidgetsOnly(apiPage, import_module.CleanPageForUpdateNoNav(apiPage))
 						_, err := m.targetClient.UpdatePage(stepCtx, pageID, cleanedPage)
 						if err == nil {
 							markPageUpdated()
 						} else if import_module.IsSidebarParentNotFound(err) || import_module.IsAdditionalPropertyError(err) {
 							_, retryErr := m.targetClient.UpdatePage(stepCtx, pageID, noNavPage)
 							if retryErr != nil {
-								addPageError(retryErr)
+								addPageUpdateError(retryErr)
 							} else {
 								markPageUpdated()
 							}
@@ -1717,17 +1737,15 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 								}
 								_, retryErr := m.targetClient.UpdatePage(stepCtx, pageID, cleanedPage)
 								if retryErr != nil {
-									noWidgets := make(api.Page)
-									for k, v := range cleanedPage {
-										if k != "widgets" {
-											noWidgets[k] = v
-										}
-									}
-									_, lastErr := m.targetClient.UpdatePage(stepCtx, pageID, noWidgets)
+									updated, lastErr := import_module.UpdatePageWithoutWidgets(stepCtx, m.targetClient, pageID, cleanedPage)
 									if lastErr != nil {
-										addPageError(lastErr)
-									} else {
+										addPageUpdateError(lastErr)
+									} else if updated {
 										markPageUpdated()
+									} else if !import_module.IsAgentIdentifierError(retryErr) {
+										addPageUpdateError(retryErr)
+									} else {
+										addPageWarning(import_module.WidgetsRejectedMessage(pageID))
 									}
 								} else {
 									markPageUpdated()
@@ -1736,7 +1754,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 								addPageError(err)
 							}
 						} else {
-							addPageError(err)
+							addPageUpdateError(err)
 						}
 					}
 
@@ -1745,12 +1763,12 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 						_, err := m.targetClient.CreatePage(stepCtx, cleanedPage)
 						if err == nil {
 							markPageCreated()
-						} else if import_module.IsConflictError(err) {
+						} else if import_module.IsConflictError(err) || import_module.IsPageTypeNotAllowedForCreationError(err) {
 							updateExistingPage()
 						} else if import_module.IsSidebarParentNotFound(err) || import_module.IsAdditionalPropertyError(err) {
 							noNavPage := import_module.CleanPageForCreateNoNav(apiPage)
 							_, retryErr := m.targetClient.CreatePage(stepCtx, noNavPage)
-							if import_module.IsConflictError(retryErr) {
+							if import_module.IsConflictError(retryErr) || import_module.IsPageTypeNotAllowedForCreationError(retryErr) {
 								updateExistingPage()
 							} else if retryErr != nil {
 								addPageError(retryErr)
@@ -1761,7 +1779,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 							noAfterPage := import_module.CleanPageForCreate(apiPage)
 							delete(noAfterPage, "after")
 							_, retryErr := m.targetClient.CreatePage(stepCtx, noAfterPage)
-							if import_module.IsConflictError(retryErr) {
+							if import_module.IsConflictError(retryErr) || import_module.IsPageTypeNotAllowedForCreationError(retryErr) {
 								updateExistingPage()
 							} else if retryErr != nil {
 								addPageError(retryErr)
@@ -1772,7 +1790,7 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 							noWidgets := import_module.CleanPageForCreate(apiPage)
 							delete(noWidgets, "widgets")
 							_, retryErr := m.targetClient.CreatePage(stepCtx, noWidgets)
-							if import_module.IsConflictError(retryErr) {
+							if import_module.IsConflictError(retryErr) || import_module.IsPageTypeNotAllowedForCreationError(retryErr) {
 								updateExistingPage()
 							} else if retryErr != nil {
 								addPageError(retryErr)

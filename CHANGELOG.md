@@ -8,6 +8,11 @@ All notable changes to this project will be documented in this file.
 
 - Software Factory checkpoint type `schema` is now `artifact` in factory module types and examples. The CLI still accepts the legacy `schema` type when reading stages from the API until stored data is migrated.
 
+### Fixed
+
+- `port import` and `port migrate` migrate widget customizations on Port-generated pages (entity pages, `$home`, `$user`, ...) instead of skipping them, including entity pages of blueprints created by the same import. Only the page's widgets are sent, so the target's own title, icon and sidebar placement are kept. A protected page that does not exist in the target is skipped with a warning. When retrying a failed page create, import now also records the error instead of dropping it. Pages whose layout Port manages (e.g. `$AuditLog`) are reported as warnings, also when Port rejects them only after a retry. So are pages whose AI agent widgets Port rejects; they are not counted as updated. Any other failure of such an update is reported as an error. With `--exclude-blueprints`, the entity pages of the excluded blueprints are left alone. Rearranged widgets count as a change.
+- `port import --output-format json` includes `warnings` (each with `type`, `message` and optional `details`).
+
 ## 0.7.1
 
 ### Changed
