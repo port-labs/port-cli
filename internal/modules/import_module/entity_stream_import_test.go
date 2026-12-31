@@ -156,7 +156,7 @@ func TestSelfRequiredIndexLevels_DeepChainAndDeterministicCycle(t *testing.T) {
 	}
 }
 
-func TestProcessChangedEntityFile_RecordsOnlyEntitiesWithOptionalRelations(t *testing.T) {
+func TestProcessEntityFile_QueuesOnlyEntitiesWithOptionalRelations(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "changed.jsonl")
 	lines := `{"identifier":"plain","blueprint":"svc"}
 {"identifier":"required-only","blueprint":"svc","relations":{"owner":"team-1"}}
@@ -167,16 +167,13 @@ func TestProcessChangedEntityFile_RecordsOnlyEntitiesWithOptionalRelations(t *te
 	}
 	var calls []bulkCall
 	importer := NewImporter(bulkRecordingServer(t, nil, &calls))
-	successful := make(map[string]bool)
-	var successMu, progressMu sync.Mutex
-	processed := 0
+	phase := &entityPhase{progress: &phaseProgress{name: "Test", total: 3}, result: &Result{}, required: map[string]string{"owner": "team"}, queue: newRelationQueue()}
 
-	err := importer.processChangedEntityFile(context.Background(), path, false, nil, map[string]string{"owner": "team"}, &Result{}, successful, &successMu, "Entities Phase 1", 3, &processed, &progressMu)
-	if err != nil {
-		t.Fatalf("processChangedEntityFile: %v", err)
+	if err := importer.processEntityFile(context.Background(), "svc", path, nil, phase); err != nil {
+		t.Fatalf("processEntityFile: %v", err)
 	}
-	if len(successful) != 1 || !successful["svc:linked"] {
-		t.Errorf("expected only svc:linked to be recorded for Phase 2, got %v", successful)
+	if !reflect.DeepEqual(phase.queue.created, map[string]bool{"linked": true}) || len(phase.queue.existing) != 0 {
+		t.Errorf("expected only linked to be queued for Phase 2, got %+v", phase.queue)
 	}
 	if len(calls) != 1 || len(calls[0].entities) != 3 {
 		t.Errorf("expected all three entities to be created, got %+v", calls)
@@ -303,6 +300,175 @@ func TestImportEntitiesFromStream_RelationOrdering(t *testing.T) {
 	}
 }
 
+// entityStore behaves like Port: creating an existing entity answers 409 and leaves it unchanged, an upsert replaces it.
+type entityStore struct {
+	mu       sync.Mutex
+	entities map[string]map[string]interface{}
+	writes   map[string]int
+	onWrite  func(blueprint string)
+	reject   map[string]bool
+}
+
+func (s *entityStore) client(t *testing.T, blueprints []map[string]interface{}) *api.Client {
+	s.writes = make(map[string]int)
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		bp := strings.Split(strings.TrimPrefix(r.URL.Path, "/blueprints/"), "/")[0]
+		switch {
+		case r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": blueprints})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/entities/bulk"):
+			if s.onWrite != nil {
+				s.onWrite(bp)
+			}
+			var body struct {
+				Entities []map[string]interface{} `json:"entities"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			failures := []map[string]interface{}{}
+			for _, e := range body.Entities {
+				id := fmt.Sprint(e["identifier"])
+				_, exists := s.entities[id]
+				if exists && r.URL.Query().Get("upsert") != "true" {
+					failures = append(failures, map[string]interface{}{"identifier": id, "statusCode": 409, "message": "taken"})
+					continue
+				}
+				if s.reject[id] {
+					failures = append(failures, map[string]interface{}{"identifier": id, "statusCode": 422, "message": "rejected"})
+					continue
+				}
+				s.entities[id] = e
+				s.writes[id]++
+			}
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": failures})
+		case strings.HasSuffix(r.URL.Path, "/entities-count"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 0})
+		case strings.HasSuffix(r.URL.Path, "/entities"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	return client
+}
+
+func TestImportEntities_ExistingEntityKeepsRelationsUntilUpdated(t *testing.T) {
+	const content = `{"entities": [
+    {"identifier":"a-old","blueprint":"a","title":"New","relations":{"b":"b-new"}},
+    {"identifier":"a-rejected","blueprint":"a","title":"New","relations":{"b":"b-new"}},
+    {"identifier":"a-new","blueprint":"a","relations":{"b":"b-new"}},
+    {"identifier":"a-plain","blueprint":"a","title":"New"},
+    {"identifier":"b-new","blueprint":"b"}
+  ]}`
+	paths := map[string]func(*Importer, *Result) error{
+		"streaming": func(i *Importer, result *Result) error {
+			inputPath := filepath.Join(t.TempDir(), "export.json")
+			if err := os.WriteFile(inputPath, []byte(content), 0o600); err != nil {
+				return err
+			}
+			return i.ImportEntitiesFromStream(context.Background(), inputPath, Options{}, result, false)
+		},
+		"non-streaming": func(i *Importer, result *Result) error {
+			var data struct {
+				Entities []api.Entity `json:"entities"`
+			}
+			if err := json.Unmarshal([]byte(content), &data); err != nil {
+				return err
+			}
+			return i.ImportEntities(context.Background(), data.Entities, true, result)
+		},
+	}
+	for name, run := range paths {
+		t.Run(name, func(t *testing.T) {
+			oldRelations := func() map[string]interface{} { return map[string]interface{}{"b": "b-old"} }
+			store := &entityStore{
+				entities: map[string]map[string]interface{}{
+					"a-old":      {"identifier": "a-old", "relations": oldRelations()},
+					"a-rejected": {"identifier": "a-rejected", "relations": oldRelations()},
+					"a-plain":    {"identifier": "a-plain"},
+				},
+				reject: map[string]bool{"a-rejected": true},
+			}
+			store.onWrite = func(string) {
+				if store.entities["a-old"]["relations"] == nil {
+					t.Error("the existing entity lost its relations during the import")
+				}
+			}
+			importer := NewImporter(store.client(t, []map[string]interface{}{{"identifier": "a"}, {"identifier": "b"}}))
+			result := &Result{}
+			if err := run(importer, result); err != nil {
+				t.Fatalf("import: %v", err)
+			}
+
+			if got := store.entities["a-old"]; got["title"] != "New" || !reflect.DeepEqual(got["relations"], map[string]interface{}{"b": "b-new"}) {
+				t.Errorf("expected the existing entity to end up complete, got %v", got)
+			}
+			if store.writes["a-old"] != 1 {
+				t.Errorf("expected the existing entity to be written once, got %d", store.writes["a-old"])
+			}
+			if !reflect.DeepEqual(store.entities["a-rejected"]["relations"], oldRelations()) {
+				t.Errorf("expected the rejected entity to stay as it was, got %v", store.entities["a-rejected"])
+			}
+			if result.EntitiesCreated != 2 || result.EntitiesUpdated != 2 {
+				t.Errorf("created=%d updated=%d; want 2 and 2 (a-rejected must not count)", result.EntitiesCreated, result.EntitiesUpdated)
+			}
+			if errs := importer.CollectedErrors(); len(errs) != 1 || !strings.Contains(errs[0], "a-rejected") {
+				t.Errorf("expected one error for a-rejected, got %v", errs)
+			}
+		})
+	}
+}
+
+func TestImportEntitiesOfBlueprints_KeepsOnlyRelationEntitiesOnDisk(t *testing.T) {
+	tempDir := t.TempDir()
+	var onDisk string
+	store := &entityStore{entities: map[string]map[string]interface{}{}}
+	store.onWrite = func(blueprint string) {
+		if blueprint != "b" {
+			return
+		}
+		files, _ := filepath.Glob(filepath.Join(tempDir, "*"))
+		for _, file := range files {
+			if strings.HasPrefix(filepath.Base(file), "b-changed-") {
+				continue
+			}
+			content, _ := os.ReadFile(file)
+			onDisk += string(content)
+		}
+	}
+	client := store.client(t, []map[string]interface{}{{"identifier": "a"}, {"identifier": "b"}})
+	entities := func(items ...api.Entity) entitystream.PageIterator {
+		return entitystream.EntityIterator(len(items), func(yield func(api.Entity) error) error {
+			for _, item := range items {
+				if err := yield(item); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	blueprints := []BlueprintEntities{
+		{Blueprint: "a", Entities: entities(
+			api.Entity{"identifier": "a-plain", "blueprint": "a"},
+			api.Entity{"identifier": "a-linked", "blueprint": "a", "relations": map[string]interface{}{"b": "b-1"}},
+		)},
+		{Blueprint: "b", Entities: entities(api.Entity{"identifier": "b-1", "blueprint": "b"})},
+	}
+	if err := NewImporter(client).ImportEntitiesOfBlueprints(context.Background(), blueprints, entitystream.FromAPI(client), EntityStreamOptions{}, &Result{}, false, nil, tempDir); err != nil {
+		t.Fatalf("ImportEntitiesOfBlueprints: %v", err)
+	}
+	if !strings.Contains(onDisk, "a-linked") || strings.Contains(onDisk, "a-plain") {
+		t.Errorf("expected only the entity with relations to be kept on disk, got %q", onDisk)
+	}
+	if leftovers, _ := os.ReadDir(tempDir); len(leftovers) != 0 {
+		t.Errorf("expected temporary files to be removed, found %d", len(leftovers))
+	}
+}
+
 func TestImportEntitiesFromStream_SelfRequiredParentsFirst(t *testing.T) {
 	inputPath := filepath.Join(t.TempDir(), "export.json")
 	content := `{
@@ -378,7 +544,7 @@ func TestImportEntitiesOfBlueprints_PhaseOneErrorStillSetsQueuedRelations(t *tes
 	}
 }
 
-func TestImportEntitiesOfBlueprints_Phase1FailureStillRunsRelationPhaseAndCleansUp(t *testing.T) {
+func TestImportEntitiesOfBlueprints_CancelledPhase1ReportsAndCleansUp(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -422,8 +588,8 @@ func TestImportEntitiesOfBlueprints_Phase1FailureStillRunsRelationPhaseAndCleans
 
 	importer := NewImporter(client)
 	err := importer.ImportEntitiesOfBlueprints(ctx, blueprints, entitystream.FromAPI(client), EntityStreamOptions{}, &Result{}, false, nil, tempDir)
-	if err == nil || !strings.Contains(err.Error(), "entities node") || !strings.Contains(err.Error(), "entity relations node") {
-		t.Fatalf("expected both the Phase 1 failure and the relation phase to be reported, got %v", err)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "entities node") {
+		t.Fatalf("expected the cancelled Phase 1 to be reported, got %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()

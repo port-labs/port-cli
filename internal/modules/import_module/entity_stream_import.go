@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/port-labs/port-cli/internal/api"
 	entitystream "github.com/port-labs/port-cli/internal/modules/entity_stream"
@@ -276,6 +275,32 @@ func (x *selfRequiredIndex) levels() []map[string]bool {
 	return levels
 }
 
+// forEachCreateLevel calls create for each group of entities that can be created together, parents first.
+// The level is nil, meaning all entities, unless the blueprint has a required relation to itself.
+func forEachCreateLevel(
+	blueprintID string,
+	required map[string]string,
+	forEachEntity func(yield func(api.Entity) error) error,
+	create func(level map[string]bool) error,
+) error {
+	index := newSelfRequiredIndex(blueprintID, required)
+	if index == nil {
+		return create(nil)
+	}
+	if err := forEachEntity(func(entity api.Entity) error {
+		index.add(entity)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, level := range index.levels() {
+		if err := create(level); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func hasOptionalRelations(entity api.Entity, required map[string]string) bool {
 	relations, _ := entity["relations"].(map[string]interface{})
 	for name := range relations {
@@ -433,10 +458,10 @@ func (i *Importer) importBlueprintEntities(
 			return nil, err
 		}
 	}
-	changedPath := ""
+	var tempFiles []string
 	cleanup := func() {
-		if changedPath != "" {
-			os.Remove(changedPath)
+		for _, path := range tempFiles {
+			os.Remove(path)
 		}
 		if ownTempDir {
 			os.RemoveAll(tempDir)
@@ -453,7 +478,8 @@ func (i *Importer) importBlueprintEntities(
 	if err != nil {
 		return nil, err
 	}
-	changedPath = changedFile.Name()
+	changedPath := changedFile.Name()
+	tempFiles = append(tempFiles, changedPath)
 	changedEncoder := json.NewEncoder(changedFile)
 	changedCount := 0
 	entityIDFilter := stringSet(opts.EntityIDs)
@@ -510,44 +536,71 @@ func (i *Importer) importBlueprintEntities(
 		return noRelationPhase, nil
 	}
 
-	i.reportProgress("Entities Phase 1", 0, changedCount)
-	processedCount := 0
-	var progressMu sync.Mutex
-	successfulEntities := make(map[string]bool)
-	var successMu sync.Mutex
-	required := importCtx.RequiredRelations[blueprintID]
-	levels := []map[string]bool{nil}
-	if index := newSelfRequiredIndex(blueprintID, required); index != nil {
-		if err := forEachPartitionEntity(ctx, changedPath, func(entity api.Entity) error {
-			index.add(entity)
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		levels = index.levels()
+	phase := &entityPhase{
+		progress: &phaseProgress{name: "Entities Phase 1", total: changedCount},
+		result:   result,
+		required: importCtx.RequiredRelations[blueprintID],
+		queue:    newRelationQueue(),
 	}
+	i.reportProgress(phase.progress.name, 0, changedCount)
+	createErr := forEachCreateLevel(blueprintID, phase.required, func(yield func(api.Entity) error) error {
+		return forEachPartitionEntity(ctx, changedPath, yield)
+	}, func(level map[string]bool) error {
+		return i.processEntityFile(ctx, blueprintID, changedPath, level, phase)
+	})
 
+	// Relation phases wait for every blueprint, so only what they need is kept, on disk.
+	created, createdErr := writeQueuedEntities(ctx, changedPath, phase.queue.created, tempDir)
+	existing, existingErr := writeQueuedEntities(ctx, changedPath, phase.queue.existing, tempDir)
+	tempFiles = append(tempFiles, created.path, existing.path)
+	os.Remove(changedPath)
+	queueErr := errors.Join(createdErr, existingErr)
+
+	relationTotal := created.count + existing.count
+	if relationTotal == 0 && queueErr == nil {
+		return noRelationPhase, createErr
+	}
 	relationPhaseOwnsCleanup = true
-	relationPhase := func() error {
+	return func() error {
 		defer cleanup()
-		relationCount, err := countSuccessfulRelationEntities(ctx, changedPath, required, successfulEntities, &successMu)
-		if err != nil {
-			return err
-		}
-		if relationCount == 0 {
+		progress := &phaseProgress{name: "Entities Phase 2 (relations)", total: relationTotal}
+		i.reportProgress(progress.name, 0, relationTotal)
+		// Created entities were counted in Phase 1.
+		return errors.Join(
+			queueErr,
+			i.processEntityFile(ctx, blueprintID, created.path, nil, &entityPhase{progress: progress}),
+			i.processEntityFile(ctx, blueprintID, existing.path, nil, &entityPhase{progress: progress, result: result}),
+		)
+	}, createErr
+}
+
+type queuedEntities struct {
+	path  string // empty when there are none
+	count int
+}
+
+// On an error, the entities written so far are still returned.
+func writeQueuedEntities(ctx context.Context, sourcePath string, ids map[string]bool, tempDir string) (queued queuedEntities, err error) {
+	if len(ids) == 0 {
+		return queued, nil
+	}
+	file, err := os.CreateTemp(tempDir, "relations-*.jsonl")
+	if err != nil {
+		return queued, err
+	}
+	defer func() {
+		err = errors.Join(err, file.Close())
+	}()
+	queued.path = file.Name()
+	encoder := json.NewEncoder(file)
+	err = forEachPartitionEntity(ctx, sourcePath, func(entity api.Entity) error {
+		if id, _ := entity["identifier"].(string); !ids[id] {
 			return nil
 		}
-		i.reportProgress("Entities Phase 2 (relations)", 0, relationCount)
-		phase2Count := 0
-		var phase2ProgressMu sync.Mutex
-		return i.processChangedEntityFile(ctx, changedPath, true, nil, required, nil, successfulEntities, &successMu, "Entities Phase 2 (relations)", relationCount, &phase2Count, &phase2ProgressMu)
-	}
-	for _, level := range levels {
-		if err := i.processChangedEntityFile(ctx, changedPath, false, level, required, result, successfulEntities, &successMu, "Entities Phase 1", changedCount, &processedCount, &progressMu); err != nil {
-			return relationPhase, err
-		}
-	}
-	return relationPhase, nil
+		queued.count++
+		return encoder.Encode(entity)
+	})
+	return queued, err
 }
 
 func stringSet(values []string) map[string]bool {
@@ -561,89 +614,28 @@ func stringSet(values []string) map[string]bool {
 	return set
 }
 
-func (i *Importer) processChangedEntityFile(
-	ctx context.Context,
-	path string,
-	withRelations bool,
-	only map[string]bool,
-	requiredRelations map[string]string,
-	result *Result,
-	successfulEntities map[string]bool,
-	successMu *sync.Mutex,
-	phaseName string,
-	total int,
-	processedCount *int,
-	progressMu *sync.Mutex,
-) error {
-	batches := make(map[string][]api.Entity)
-	// Only entities with optional relations need Phase 2; recording just those bounds memory.
-	optionalInBatch := make(map[string]map[string]bool)
-	flush := func(bpID string) {
-		chunk := batches[bpID]
-		if len(chunk) == 0 {
-			return
+// processEntityFile sends the entities of a one-blueprint file in batches; only limits it to those identifiers.
+func (i *Importer) processEntityFile(ctx context.Context, blueprintID, path string, only map[string]bool, phase *entityPhase) error {
+	if path == "" {
+		return nil
+	}
+	var batch []api.Entity
+	flush := func() {
+		if len(batch) > 0 {
+			i.processBulkChunk(ctx, blueprintID, batch, phase)
+			batch = nil
 		}
-		var trackSuccess func(string) bool
-		if !withRelations {
-			ids := optionalInBatch[bpID]
-			trackSuccess = func(id string) bool { return ids[id] }
-		}
-		i.processBulkChunk(ctx, bpID, chunk, withRelations, result, successfulEntities, trackSuccess, successMu, phaseName, total, processedCount, progressMu)
-		batches[bpID] = nil
-		optionalInBatch[bpID] = nil
 	}
 	err := forEachPartitionEntity(ctx, path, func(entity api.Entity) error {
-		bpID, _ := entity["blueprint"].(string)
-		entityID, _ := entity["identifier"].(string)
-		if bpID == "" || entityID == "" {
+		if id, _ := entity["identifier"].(string); only != nil && !only[id] {
 			return nil
 		}
-		if only != nil && !only[entityID] {
-			return nil
-		}
-		if withRelations {
-			successMu.Lock()
-			success := successfulEntities[fmt.Sprintf("%s:%s", bpID, entityID)]
-			successMu.Unlock()
-			if !success || !hasOptionalRelations(entity, requiredRelations) {
-				return nil
-			}
-		} else {
-			if hasOptionalRelations(entity, requiredRelations) {
-				if optionalInBatch[bpID] == nil {
-					optionalInBatch[bpID] = make(map[string]bool)
-				}
-				optionalInBatch[bpID][entityID] = true
-			}
-			entity = stripOptionalRelations(entity, requiredRelations)
-		}
-		batches[bpID] = append(batches[bpID], entity)
-		if len(batches[bpID]) >= EntityBulkBatchSize {
-			flush(bpID)
+		batch = append(batch, entity)
+		if len(batch) >= EntityBulkBatchSize {
+			flush()
 		}
 		return nil
 	})
-	for bpID := range batches {
-		flush(bpID)
-	}
+	flush()
 	return err
-}
-
-func countSuccessfulRelationEntities(ctx context.Context, path string, requiredRelations map[string]string, successfulEntities map[string]bool, successMu *sync.Mutex) (int, error) {
-	count := 0
-	err := forEachPartitionEntity(ctx, path, func(entity api.Entity) error {
-		if !hasOptionalRelations(entity, requiredRelations) {
-			return nil
-		}
-		bpID, _ := entity["blueprint"].(string)
-		entityID, _ := entity["identifier"].(string)
-		successMu.Lock()
-		success := successfulEntities[fmt.Sprintf("%s:%s", bpID, entityID)]
-		successMu.Unlock()
-		if success {
-			count++
-		}
-		return nil
-	})
-	return count, err
 }

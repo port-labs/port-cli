@@ -2217,12 +2217,9 @@ func TestBulkUpsertEntities_AllSucceed(t *testing.T) {
 	}
 
 	result := &Result{}
-	successful := make(map[string]bool)
-	var successMu sync.Mutex
-	count := 0
-	var progressMu sync.Mutex
+	progress := &phaseProgress{name: "Test", total: len(entities)}
 
-	importer.bulkUpsertEntities(context.Background(), entities, false, result, successful, &successMu, "Test", len(entities), &count, &progressMu)
+	importer.bulkUpsertEntities(context.Background(), entities, &entityPhase{progress: progress, result: result, queue: newRelationQueue()})
 
 	if len(bulkPaths) != 2 {
 		t.Errorf("expected 2 bulk calls, got %d", len(bulkPaths))
@@ -2233,8 +2230,8 @@ func TestBulkUpsertEntities_AllSucceed(t *testing.T) {
 	if result.EntitiesUpdated != 0 {
 		t.Errorf("expected EntitiesUpdated=0, got %d", result.EntitiesUpdated)
 	}
-	if len(successful) != 25 {
-		t.Errorf("expected 25 successful entities, got %d", len(successful))
+	if progress.processed != 25 {
+		t.Errorf("expected 25 processed entities, got %d", progress.processed)
 	}
 }
 
@@ -2278,12 +2275,9 @@ func TestBulkUpsertEntities_ConflictsRetried(t *testing.T) {
 	}
 
 	result := &Result{}
-	successful := make(map[string]bool)
-	var successMu sync.Mutex
-	count := 0
-	var progressMu sync.Mutex
+	progress := &phaseProgress{name: "Test", total: len(entities)}
 
-	importer.bulkUpsertEntities(context.Background(), entities, false, result, successful, &successMu, "Test", len(entities), &count, &progressMu)
+	importer.bulkUpsertEntities(context.Background(), entities, &entityPhase{progress: progress, result: result, queue: newRelationQueue()})
 
 	if callCount != 2 {
 		t.Errorf("expected 2 bulk calls (original + retry), got %d", callCount)
@@ -2294,8 +2288,8 @@ func TestBulkUpsertEntities_ConflictsRetried(t *testing.T) {
 	if result.EntitiesUpdated != 1 {
 		t.Errorf("expected EntitiesUpdated=1, got %d", result.EntitiesUpdated)
 	}
-	if len(successful) != 2 {
-		t.Errorf("expected 2 successful entities, got %d", len(successful))
+	if progress.processed != 2 {
+		t.Errorf("expected 2 processed entities, got %d", progress.processed)
 	}
 }
 
