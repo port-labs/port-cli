@@ -2416,3 +2416,43 @@ func TestExportFromSource_AutomationsIncludeOnlyAutomationTriggers(t *testing.T)
 		t.Fatalf("expected only automation action, got %#v", data.Actions)
 	}
 }
+
+func TestExportFromSource_SkipsPermissionsPortDoesNotHave(t *testing.T) {
+	var mu sync.Mutex
+	requested := map[string]bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/actions":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "actions": []map[string]interface{}{
+				{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service"}},
+				{"identifier": "on_change", "trigger": map[string]interface{}{"type": "automation"}},
+			}})
+		case r.URL.Path == "/pages":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "pages": []map[string]interface{}{
+				{"identifier": "dashboard"}, {"identifier": "serviceEntity", "protected": true},
+			}})
+		case strings.HasSuffix(r.URL.Path, "/permissions"):
+			mu.Lock()
+			requested[r.URL.Path] = true
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "permissions": map[string]interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	m := &Module{sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	data, _, _, err := m.exportFromSource(context.Background(), Options{SkipEntities: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requested) != 2 || !requested["/actions/deploy/permissions"] || !requested["/pages/dashboard/permissions"] {
+		t.Errorf("expected permissions of the self-service action and the normal page only, got %v", requested)
+	}
+	if len(data.Actions) != 2 || len(data.Pages) != 2 {
+		t.Errorf("automations and protected pages must still be migrated, got %d actions and %d pages", len(data.Actions), len(data.Pages))
+	}
+}

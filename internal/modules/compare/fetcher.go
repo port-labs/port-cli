@@ -71,8 +71,9 @@ func (f *Fetcher) fetchFromFile(ctx context.Context, filePath string) (*OrgData,
 	}
 
 	return &OrgData{
-		Name: filePath,
-		Data: data,
+		Name:     filePath,
+		Data:     data,
+		FromFile: true,
 	}, nil
 }
 

@@ -286,7 +286,7 @@ func TestCollector_ExcludeBlueprintsExcludesTheirActionsAndPermissions(t *testin
 		t.Errorf("expected only actions not bound to service, got %v", got)
 	}
 	sort.Strings(permissionRequests)
-	if !reflect.DeepEqual(permissionRequests, []string{"domain-action", "org-wide"}) {
+	if !reflect.DeepEqual(permissionRequests, []string{"domain-action"}) {
 		t.Errorf("expected permissions fetched only for kept actions, got %v", permissionRequests)
 	}
 	for id := range data.ActionPermissions {
@@ -1539,5 +1539,47 @@ func TestCollector_OrgWideActionOnly_RecordsReferencedBlueprintIDs(t *testing.T)
 	}
 	if data.ReferencedBlueprintIDs["domain"] {
 		t.Errorf("did not expect 'domain' referenced, got %v", data.ReferencedBlueprintIDs)
+	}
+}
+
+func TestCollector_SkipsPermissionsPortDoesNotHave(t *testing.T) {
+	var mu sync.Mutex
+	requested := map[string]bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/actions":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "actions": []map[string]interface{}{
+				{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service"}},
+				{"identifier": "legacy"},
+				{"identifier": "on_change", "trigger": map[string]interface{}{"type": "automation"}},
+			}})
+		case r.URL.Path == "/pages":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "pages": []map[string]interface{}{
+				{"identifier": "dashboard"}, {"identifier": "serviceEntity", "protected": true},
+			}})
+		case strings.HasSuffix(r.URL.Path, "/permissions"):
+			mu.Lock()
+			requested[r.URL.Path] = true
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "permissions": map[string]interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	client := api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	data, err := NewCollector(client).Collect(context.Background(), Options{SkipEntities: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"/actions/deploy/permissions": true, "/actions/legacy/permissions": true, "/pages/dashboard/permissions": true}
+	if !reflect.DeepEqual(requested, want) {
+		t.Errorf("requested permissions %v; want %v", requested, want)
+	}
+	if len(data.Actions) != 3 || len(data.Pages) != 2 {
+		t.Errorf("automations and protected pages must still be exported, got %d actions and %d pages", len(data.Actions), len(data.Pages))
 	}
 }

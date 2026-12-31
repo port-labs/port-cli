@@ -3,6 +3,7 @@ package compare
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -55,6 +56,9 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*CompareResult, err
 		return nil, fmt.Errorf("failed to fetch target data: %w", err)
 	}
 
+	markMissingFromFile(sourceData, targetData, opts.IncludeResources)
+	markMissingFromFile(targetData, sourceData, opts.IncludeResources)
+
 	// Compute differences
 	differ := NewDiffer()
 	result := differ.Diff(sourceData.Data, targetData.Data, opts.IncludeResources)
@@ -66,10 +70,33 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*CompareResult, err
 	return result, nil
 }
 
+var errNotInFile = errors.New("not in the export file")
+
+// Export files store teams and users that were not exported as empty lists, which would look like none exist.
+func markMissingFromFile(file, other *OrgData, include []string) {
+	if !file.FromFile {
+		return
+	}
+	mark := func(resource string, count, otherCount int) {
+		if count > 0 || otherCount == 0 || !shouldInclude(resource, include) {
+			return
+		}
+		if file.Data.Unavailable == nil {
+			file.Data.Unavailable = make(map[string]error)
+		}
+		file.Data.Unavailable[resource] = errNotInFile
+	}
+	mark("teams", len(file.Data.Teams), len(other.Data.Teams))
+	mark("users", len(file.Data.Users), len(other.Data.Users))
+}
+
 func unavailableWarnings(org *OrgData) []string {
 	var warnings []string
 	for _, resource := range []string{"teams", "users"} {
-		if err := org.Data.Unavailable[resource]; err != nil {
+		err := org.Data.Unavailable[resource]
+		if errors.Is(err, errNotInFile) {
+			warnings = append(warnings, fmt.Sprintf("%s were not compared because %s contains none (older CLI versions and --skip-entities leave them out)", resource, org.Name))
+		} else if err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s were not compared because %s's could not be read: %v", resource, org.Name, err))
 		}
 	}

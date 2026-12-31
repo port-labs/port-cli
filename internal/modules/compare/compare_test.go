@@ -3,8 +3,11 @@ package compare
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -803,5 +806,40 @@ func TestDiffTeams_NullAndEmptyDescriptionAreEqual(t *testing.T) {
 	teams := NewDiffer().Diff(source, target, nil).Teams
 	if len(teams.Modified) != 1 || teams.Modified[0].Identifier != "changed" {
 		t.Errorf("expected only the changed description to be a difference, got %+v", teams.Modified)
+	}
+}
+
+func TestExecute_FileWithoutTeamsAndUsersIsNotADifference(t *testing.T) {
+	write := func(name, content string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	empty := write("old.json", `{"blueprints":[{"identifier":"service"}],"teams":[],"users":[]}`)
+	full := write("new.json", `{"blueprints":[{"identifier":"service"}],"teams":[{"name":"Backend"}],"users":[{"email":"a@example.com"}]}`)
+	compare := func(source, target string, include ...string) *CompareResult {
+		result, err := NewModule(nil).Execute(context.Background(), Options{SourceFile: source, TargetFile: target, IncludeResources: include})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	for _, result := range []*CompareResult{compare(empty, full), compare(full, empty)} {
+		if !result.Identical || len(result.Warnings) != 2 || !strings.Contains(result.Warnings[0], "old.json contains none") {
+			t.Errorf("expected no difference and a warning for teams and users, got identical=%v warnings=%v", result.Identical, result.Warnings)
+		}
+	}
+	for name, result := range map[string]*CompareResult{"both empty": compare(empty, empty), "not included": compare(empty, full, "blueprints")} {
+		if !result.Identical || len(result.Warnings) != 0 {
+			t.Errorf("%s: expected no difference and no warning, got identical=%v warnings=%v", name, result.Identical, result.Warnings)
+		}
+	}
+
+	source := &OrgData{Name: "a", Data: &export.Data{}}
+	markMissingFromFile(source, &OrgData{Name: "b", Data: &export.Data{Teams: []api.Team{{"name": "Backend"}}}}, nil)
+	if len(source.Data.Unavailable) != 0 {
+		t.Error("an organization without teams must still be compared")
 	}
 }

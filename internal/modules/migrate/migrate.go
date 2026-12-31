@@ -557,7 +557,7 @@ func (m *Module) exportFromSource(ctx context.Context, opts Options) (*export.Da
 			if shouldCollect("action-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, action := range selectedActions {
 					actionID, ok := action["identifier"].(string)
-					if !ok {
+					if !ok || !export.ActionHasPermissions(action) {
 						continue
 					}
 					aID := actionID
@@ -605,7 +605,7 @@ func (m *Module) exportFromSource(ctx context.Context, opts Options) (*export.Da
 			if shouldCollect("page-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, page := range pages {
 					pageID, ok := page["identifier"].(string)
-					if !ok || pageID == "" {
+					if !ok || pageID == "" || !export.PageHasPermissions(page) {
 						continue
 					}
 					pID := pageID

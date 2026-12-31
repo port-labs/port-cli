@@ -473,7 +473,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 			if shouldCollect("action-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, action := range selectedActions {
 					actionID, ok := action["identifier"].(string)
-					if !ok {
+					if !ok || !ActionHasPermissions(action) {
 						continue
 					}
 					aID := actionID // capture for goroutine closure
@@ -522,7 +522,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 			if shouldCollect("page-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, page := range pages {
 					pageID, ok := page["identifier"].(string)
-					if !ok || pageID == "" {
+					if !ok || pageID == "" || !PageHasPermissions(page) {
 						continue
 					}
 					pID := pageID
@@ -602,4 +602,16 @@ func ApplyBlueprintExclusions(all []api.Blueprint, excludeDeep, excludeSchema []
 		dataList = append(dataList, bp)
 	}
 	return iterList, dataList
+}
+
+// Port has permissions for self-service actions only and rejects the request for automations.
+func ActionHasPermissions(action api.Action) bool {
+	trigger, _ := action["trigger"].(map[string]interface{})
+	return trigger["type"] != "automation"
+}
+
+// Port has no permissions for the pages it generates and rejects the request.
+func PageHasPermissions(page api.Page) bool {
+	protected, _ := page["protected"].(bool)
+	return !protected
 }
