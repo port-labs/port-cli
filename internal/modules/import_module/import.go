@@ -2230,8 +2230,12 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 		err          error
 	)
 
+	// Port generates protected pages, so they are never created.
+	protected, _ := page["protected"].(bool)
 	createPosted = pageForCreate
-	createdPage, err = i.client.CreatePage(ctx, createPosted)
+	if !protected {
+		createdPage, err = i.client.CreatePage(ctx, createPosted)
+	}
 
 	warnProtectedPage := func(message string) {
 		result.Warnings = append(result.Warnings, ValidationWarning{
@@ -2260,7 +2264,9 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 
 	needsUpdate := false
 	i.mu.Lock()
-	if err == nil {
+	if protected {
+		needsUpdate = true
+	} else if err == nil {
 		result.PagesCreated++
 		i.mu.Unlock()
 		i.logPageCreateMismatch(ctx, pageID, pageForCreate, createPosted, createdPage)

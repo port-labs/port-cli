@@ -473,6 +473,9 @@ func stripWidgetMeta(v interface{}) interface{} {
 			if widgetMetaFields[k] {
 				continue
 			}
+			if widgets, ok := val["widgets"].([]interface{}); ok && k == "layout" {
+				item = layoutByPosition(item, widgets)
+			}
 			if hidden, ok := item.([]interface{}); ok && k == "hiddenQuery" {
 				out[k] = sortedStrings(hidden)
 				continue
@@ -489,6 +492,42 @@ func stripWidgetMeta(v interface{}) interface{} {
 	default:
 		return v
 	}
+}
+
+// A layout refers to widgets by id, which differs between organizations, so the widget's position is compared.
+func layoutByPosition(layout interface{}, widgets []interface{}) interface{} {
+	position := make(map[string]int, len(widgets))
+	for i, w := range widgets {
+		widget, _ := w.(map[string]interface{})
+		if id, ok := widget["id"].(string); ok {
+			position[id] = i
+		}
+	}
+	var replace func(v interface{}) interface{}
+	replace = func(v interface{}) interface{} {
+		switch val := v.(type) {
+		case map[string]interface{}:
+			out := make(map[string]interface{}, len(val)+1)
+			for k, item := range val {
+				out[k] = replace(item)
+			}
+			if id, ok := val["id"].(string); ok {
+				if i, known := position[id]; known {
+					out["widgetPosition"] = i
+				}
+			}
+			return out
+		case []interface{}:
+			out := make([]interface{}, len(val))
+			for i, item := range val {
+				out[i] = replace(item)
+			}
+			return out
+		default:
+			return v
+		}
+	}
+	return replace(layout)
 }
 
 func widgetsEqual(a, b interface{}) bool {

@@ -334,3 +334,31 @@ func TestCompare_ActionPermissions(t *testing.T) {
 
 // Compile-time check: Context import used to avoid unused import error.
 var _ = context.Background
+
+func TestComparePages_ProtectedPageLayoutChange(t *testing.T) {
+	comparer := &DiffComparer{}
+	home := func(first, second string, layout ...string) []api.Page {
+		var columns []interface{}
+		for _, id := range layout {
+			columns = append(columns, map[string]interface{}{"id": id, "size": 6})
+		}
+		return []api.Page{{"identifier": "$home", "protected": true, "widgets": []interface{}{map[string]interface{}{
+			"id": first + "-root", "type": "dashboard-widget",
+			"layout": []interface{}{map[string]interface{}{"height": 400, "columns": columns}},
+			"widgets": []interface{}{
+				map[string]interface{}{"id": first, "type": "markdown", "title": "A"},
+				map[string]interface{}{"id": second, "type": "markdown", "title": "B"},
+			},
+		}}}}
+	}
+	current := home("dst-a", "dst-b", "dst-a", "dst-b")
+
+	_, update, skip, _ := comparer.comparePages(home("src-a", "src-b", "src-a", "src-b"), current, nil, nil, nil)
+	if len(update) != 0 || len(skip) != 1 {
+		t.Errorf("expected the same arrangement with other ids to be skipped, got update=%v skip=%v", update, skip)
+	}
+	_, update, _, _ = comparer.comparePages(home("src-a", "src-b", "src-b", "src-a"), current, nil, nil, nil)
+	if len(update) != 1 {
+		t.Errorf("expected swapped widgets to update $home, got %v", update)
+	}
+}

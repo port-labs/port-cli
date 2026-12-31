@@ -558,7 +558,6 @@ var pageAgentIdentifierResponse = pageResponse{http.StatusUnprocessableEntity, m
 func TestImportPages_ProtectedPageRetryOutcomes(t *testing.T) {
 	tests := []struct {
 		name        string
-		posts       []pageResponse
 		patches     []pageResponse
 		wantUpdated int
 		wantWarning bool
@@ -566,37 +565,28 @@ func TestImportPages_ProtectedPageRetryOutcomes(t *testing.T) {
 	}{
 		{
 			name:        "layout-managed after an additional-property retry is a warning",
-			posts:       []pageResponse{pageNotCreatableResponse},
 			patches:     []pageResponse{pageWidgetsAdditionalPropertyResponse, pageLayoutManagedResponse},
 			wantWarning: true,
 		},
 		{
 			name:      "non-layout server error is an error",
-			posts:     []pageResponse{pageNotCreatableResponse},
 			patches:   []pageResponse{{http.StatusNotImplemented, map[string]interface{}{"ok": false, "error": "not_implemented"}}},
 			wantError: true,
 		},
 		{
 			name:        "agent widget rejected on update is a warning, not an update",
-			posts:       []pageResponse{pageNotCreatableResponse},
 			patches:     []pageResponse{pageAgentIdentifierResponse, pageAgentIdentifierResponse},
 			wantWarning: true,
 		},
 		{
-			name:        "agent widget rejected on create is a warning, not an update",
-			posts:       []pageResponse{pageAgentIdentifierResponse},
-			wantWarning: true,
-		},
-		{
-			name:        "create retry refused for a generated page falls back to update",
-			posts:       []pageResponse{pageAdditionalPropertyResponse, pageNotCreatableResponse},
+			name:        "widgets are updated without trying to create the page",
 			wantUpdated: 1,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var mu sync.Mutex
-			posts, patches := tt.posts, tt.patches
+			patches := tt.patches
 			next := func(queue *[]pageResponse) pageResponse {
 				mu.Lock()
 				defer mu.Unlock()
@@ -614,7 +604,7 @@ func TestImportPages_ProtectedPageRetryOutcomes(t *testing.T) {
 				var resp pageResponse
 				switch {
 				case r.Method == http.MethodPost && r.URL.Path == "/pages":
-					resp = next(&posts)
+					t.Error("a protected page must not be created")
 				case r.Method == http.MethodPatch && r.URL.Path == "/pages/serviceEntity":
 					resp = next(&patches)
 				case r.Method == http.MethodGet && r.URL.Path == "/pages/serviceEntity":
@@ -2344,5 +2334,32 @@ func TestImportEntities_UsesBulkForBothPhases(t *testing.T) {
 	}
 	if !phaseNames["Entities Phase 2 (relations)"] {
 		t.Error("progress must report 'Entities Phase 2 (relations)'")
+	}
+}
+
+func TestImportPages_GeneratedPageWithoutProtectedFlagFallsBackToUpdate(t *testing.T) {
+	var mu sync.Mutex
+	posts := []pageResponse{pageAdditionalPropertyResponse, pageNotCreatableResponse}
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/pages" && len(posts) > 0 {
+			w.WriteHeader(posts[0].status)
+			json.NewEncoder(w).Encode(posts[0].body)
+			posts = posts[1:]
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "page": map[string]interface{}{"identifier": "serviceEntity"}})
+	})
+
+	page := api.Page{"identifier": "serviceEntity", "type": "entity", "title": "Service", "widgets": []interface{}{}}
+	importer := NewImporter(client)
+	result := &Result{}
+	importer.importPages(context.Background(), []api.Page{page}, result)
+	if result.PagesUpdated != 1 || len(posts) != 0 || importer.errors.HasErrors() {
+		t.Errorf("expected an update after two rejected creates, got updated=%d creates left=%d errors=%v", result.PagesUpdated, len(posts), importer.errors)
 	}
 }
