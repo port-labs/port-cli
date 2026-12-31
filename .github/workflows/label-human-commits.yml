@@ -30,6 +30,7 @@ jobs:
           LABEL: human-commits
         run: |
           set -euo pipefail
+          # The listed logins are agents that commit from regular user accounts.
           HUMAN_COMMITS=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/commits?per_page=100" | jq -r '
             .[]
             | select((.parents | length) < 2)

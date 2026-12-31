@@ -2,9 +2,11 @@ package workflows
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -232,6 +234,32 @@ func TestLabelHumanCommits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLabelHumanCommitsWorkflowIsSafeForForks(t *testing.T) {
+	wf, labelJob := loadWorkflow(t)
+
+	wantOn := map[string]trigger{
+		"pull_request_target": {Types: []string{"opened", "synchronize", "reopened", "ready_for_review"}},
+	}
+	if !reflect.DeepEqual(wf.On, wantOn) {
+		t.Errorf("triggers = %v, want %v", wf.On, wantOn)
+	}
+	if labelJob.If != "" {
+		t.Errorf("job should run for drafts and forks, got if: %s", labelJob.If)
+	}
+	if want := map[string]string{"pull-requests": "write"}; !maps.Equal(wf.Permissions, want) {
+		t.Errorf("permissions = %v, want %v", wf.Permissions, want)
+	}
+	if labelJob.Permissions != nil {
+		t.Errorf("job should not override the permissions, got %v", labelJob.Permissions)
+	}
+	if uses := labelJob.Steps[0].Uses; uses != "" {
+		t.Errorf("step should not use an action, got %s", uses)
+	}
+	if strings.Contains(labelJob.Steps[0].Run, "${{") {
+		t.Error("script should take values from env, not from expressions")
 	}
 }
 
