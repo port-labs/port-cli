@@ -4,6 +4,7 @@ package compare
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -760,5 +761,47 @@ func TestJSONOutputStructure(t *testing.T) {
 	}
 	if bps.Modified[0].Changes[0].Path != "title" {
 		t.Errorf("expected change path 'title', got %s", bps.Modified[0].Changes[0].Path)
+	}
+}
+
+func TestUnavailableResourcesAreNotCompared(t *testing.T) {
+	source := &export.Data{Users: []api.User{{"email": "a@example.com"}}, Teams: []api.Team{{"name": "Backend"}}}
+	target := &export.Data{Teams: []api.Team{{"name": "Backend"}}, Unavailable: map[string]error{"users": errors.New("503")}}
+
+	result := NewDiffer().Diff(source, target, nil)
+	if !result.Identical || result.Users.Summary != (DiffSummary{}) {
+		t.Errorf("users that could not be read must not count as a difference, got %+v", result.Users)
+	}
+
+	target.Blueprints = []api.Blueprint{{"identifier": "service"}}
+	result = NewDiffer().Diff(source, target, nil)
+	formatters := map[string]func(*bytes.Buffer) error{
+		"text":   func(b *bytes.Buffer) error { return NewTextFormatter(b, false, false, nil).Format(result) },
+		"html":   func(b *bytes.Buffer) error { return NewHTMLFormatter(b, false).Format(result) },
+		"simple": func(b *bytes.Buffer) error { return NewHTMLFormatter(b, true).Format(result) },
+	}
+	for name, format := range formatters {
+		var buf bytes.Buffer
+		if err := format(&buf); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(buf.String(), "Users") || !strings.Contains(buf.String(), "Teams") {
+			t.Errorf("%s: expected only the users section to be left out, got %s", name, buf.String())
+		}
+	}
+
+	warnings := unavailableWarnings(&OrgData{Name: "prod", Data: target})
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "users were not compared") || !strings.Contains(warnings[0], "prod") {
+		t.Errorf("expected one warning naming users and the organization, got %v", warnings)
+	}
+}
+
+func TestDiffTeams_NullAndEmptyDescriptionAreEqual(t *testing.T) {
+	source := &export.Data{Teams: []api.Team{{"name": "null", "description": nil}, {"name": "missing"}, {"name": "changed", "description": nil}}}
+	target := &export.Data{Teams: []api.Team{{"name": "null", "description": ""}, {"name": "missing", "description": ""}, {"name": "changed", "description": "Owns billing"}}}
+
+	teams := NewDiffer().Diff(source, target, nil).Teams
+	if len(teams.Modified) != 1 || teams.Modified[0].Identifier != "changed" {
+		t.Errorf("expected only the changed description to be a difference, got %+v", teams.Modified)
 	}
 }

@@ -485,24 +485,33 @@ func TestExecute_ExportsTeamsAndUsers(t *testing.T) {
 	}
 }
 
-func TestExecute_TeamsFetchFailureFailsExport(t *testing.T) {
+func TestExecute_TeamsFetchFailure(t *testing.T) {
 	server := httptest.NewServer(teamsAndUsersHandler(http.StatusBadRequest, func(string) {}))
 	defer server.Close()
-
 	module := &Module{client: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
-	result, err := module.Execute(context.Background(), Options{
-		OutputPath: filepath.Join(t.TempDir(), "export.json"),
-		Format:     "json",
-	})
-	if err == nil && result.Success {
-		t.Fatal("expected export to fail when /teams fails")
+	execute := func(include []string) *Result {
+		result, err := module.Execute(context.Background(), Options{
+			OutputPath:       filepath.Join(t.TempDir(), "export.json"),
+			Format:           "json",
+			IncludeResources: include,
+		})
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		return result
 	}
-	msg := fmt.Sprint(err)
-	if result != nil && result.Error != nil {
-		msg += " " + result.Error.Error()
+
+	result := execute(nil)
+	if !result.Success || result.UsersCount != 1 || result.TeamsCount != 0 {
+		t.Errorf("expected a default export to succeed without teams, got %+v", result)
 	}
-	if !strings.Contains(msg, "failed to get teams") {
-		t.Errorf("expected the teams failure to be reported, got %q", msg)
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "failed to get teams") {
+		t.Errorf("expected a warning about teams, got %v", result.Warnings)
+	}
+
+	result = execute([]string{"teams"})
+	if result.Success || !strings.Contains(fmt.Sprint(result.Error), "failed to get teams") {
+		t.Errorf("expected the export to fail when teams were requested, got success=%v error=%v", result.Success, result.Error)
 	}
 }
 

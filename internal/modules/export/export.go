@@ -47,6 +47,7 @@ type Result struct {
 	FoldersCount      int
 	Format            string
 	TimeoutErrors     []string // Blueprints that timed out during export
+	Warnings          []string // Non-fatal issues encountered during collection
 	Error             error
 }
 
@@ -107,6 +108,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 		FoldersCount:      len(data.Folders),
 		Format:            formatType,
 		TimeoutErrors:     data.TimeoutErrors,
+		Warnings:          data.Warnings,
 	}, nil
 }
 

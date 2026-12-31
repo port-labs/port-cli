@@ -68,9 +68,9 @@ func (o Options) skipsBlueprintEntities() bool {
 
 // ValidationWarning represents a pre-import validation warning.
 type ValidationWarning struct {
-	Type    string // "cycle", "missing_dependency", "protected_resource", "orphaned_permission_field"
-	Message string
-	Details []string
+	Type    string   `json:"type"` // "cycle", "missing_dependency", "protected_resource", "orphaned_permission_field"
+	Message string   `json:"message"`
+	Details []string `json:"details,omitempty"`
 }
 
 // Result represents the result of an import operation.
@@ -160,6 +160,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(data, diffResult, opts)
+		result.Warnings = append(result.Warnings, diffResult.Warnings...)
 		if streamEntities {
 			importer := NewImporter(m.client)
 			if opts.ProgressCallback != nil {
@@ -189,6 +190,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("import failed: %w", err)
 	}
+	result.Warnings = append(result.Warnings, diffResult.Warnings...)
 	if streamEntities {
 		if err := importer.ImportEntitiesFromStream(ctx, opts.InputPath, opts, result, false); err != nil {
 			return nil, fmt.Errorf("streaming entity import failed: %w", err)

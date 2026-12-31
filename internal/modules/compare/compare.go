@@ -60,9 +60,20 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*CompareResult, err
 	result := differ.Diff(sourceData.Data, targetData.Data, opts.IncludeResources)
 	result.Source = sourceData.Name
 	result.Target = targetData.Name
+	result.Warnings = append(unavailableWarnings(sourceData), unavailableWarnings(targetData)...)
 	result.Timestamp = time.Now().UTC().Format(time.RFC3339)
 
 	return result, nil
+}
+
+func unavailableWarnings(org *OrgData) []string {
+	var warnings []string
+	for _, resource := range []string{"teams", "users"} {
+		if err := org.Data.Unavailable[resource]; err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s were not compared because %s's could not be read: %v", resource, org.Name, err))
+		}
+	}
+	return warnings
 }
 
 // FormatOutput formats the result based on options.

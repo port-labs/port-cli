@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"slices"
 	"testing"
 
 	exportmodule "github.com/port-labs/port-cli/internal/modules/export"
@@ -91,6 +92,18 @@ func TestExportJSONSummaryIncludesP1Fields(t *testing.T) {
 		if got := data[key]; got != want {
 			t.Fatalf("%s = %#v, want %#v", key, got, want)
 		}
+	}
+}
+
+func TestExportJSONSummary_Warnings(t *testing.T) {
+	result := &exportmodule.Result{Warnings: []string{"failed to get users"}, TimeoutErrors: []string{"service"}}
+	got, _ := exportJSONSummary(result, exportJSONSummaryOptions{})["warnings"].([]string)
+	want := []string{"failed to get users", "1 blueprint(s) timed out during export"}
+	if !slices.Equal(got, want) {
+		t.Errorf("warnings = %v, want %v", got, want)
+	}
+	if _, ok := exportJSONSummary(&exportmodule.Result{}, exportJSONSummaryOptions{})["warnings"]; ok {
+		t.Error("expected no warnings key when there are no warnings")
 	}
 }
 

@@ -71,6 +71,8 @@ type CompareResult struct {
 	BlueprintPermissions ResourceDiff
 	ActionPermissions    ResourceDiff
 	Entities             ResourceDiff
+	NotCompared          map[string]bool // "teams" or "users" when either side could not be read
+	Warnings             []string
 }
 
 // OrgData wraps export.Data for comparison.

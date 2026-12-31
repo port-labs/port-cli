@@ -3,6 +3,7 @@ package export
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -82,6 +83,8 @@ type Data struct {
 	Integrations    []api.Integration
 	TimeoutErrors   []string // Blueprints that timed out during export
 	Warnings        []string // Non-fatal issues encountered during collection
+	// Unavailable maps "teams" or "users" to the error when it could not be read, so empty does not mean none exist.
+	Unavailable map[string]error
 	// ReferencedBlueprintIDs is populated when Options.AutoScopeBlueprints is
 	// true: the set of blueprint identifiers that produced at least one
 	// matching entity/scorecard/action during Collect. Always non-nil.
@@ -236,6 +239,19 @@ func FilterBlueprintsToReferenced(blueprints []api.Blueprint, referenced map[str
 	return scoped
 }
 
+// Port stores a team imported with a null description as "".
+func WithEmptyDescription(team api.Team) api.Team {
+	if team["description"] != nil {
+		return team
+	}
+	normalized := make(api.Team, len(team)+1)
+	for k, v := range team {
+		normalized[k] = v
+	}
+	normalized["description"] = ""
+	return normalized
+}
+
 // Collect collects all data from Port API concurrently.
 func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 	data := &Data{
@@ -253,6 +269,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 		ActionPermissions:      make(map[string]api.Permissions),
 		PagePermissions:        make(map[string]api.Permissions),
 		ReferencedBlueprintIDs: make(map[string]bool),
+		Unavailable:            make(map[string]error),
 	}
 
 	// Collect blueprints first (needed for other resources)
@@ -381,12 +398,25 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 		}
 	}
 
+	// A resource the caller did not ask for by name must not fail the whole run.
+	markUnavailable := func(resource string, err error) error {
+		err = fmt.Errorf("failed to get %s: %w", resource, err)
+		if ctx.Err() != nil || slices.Contains(opts.IncludeResources, resource) {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		data.Unavailable[resource] = err
+		data.Warnings = append(data.Warnings, err.Error())
+		return nil
+	}
+
 	// Collect organization-wide resources
 	if !opts.SkipEntities && shouldCollect("teams", opts.IncludeResources) {
 		g.Go(func() error {
 			teams, err := c.client.GetTeams(ctx)
 			if err != nil {
-				return fmt.Errorf("failed to get teams: %w", err)
+				return markUnavailable("teams", err)
 			}
 
 			teams = FilterByField(teams, opts.Teams, "name")
@@ -402,7 +432,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 		g.Go(func() error {
 			users, err := c.client.GetUsers(ctx)
 			if err != nil {
-				return fmt.Errorf("failed to get users: %w", err)
+				return markUnavailable("users", err)
 			}
 
 			users = FilterByField(users, opts.Users, "email")

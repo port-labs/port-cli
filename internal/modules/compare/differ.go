@@ -39,7 +39,13 @@ func NewDiffer() *Differ {
 // An empty include slice means all resource types are compared.
 func (d *Differ) Diff(source, target *export.Data, include []string) *CompareResult {
 	result := &CompareResult{
-		Identical: true,
+		Identical:   true,
+		NotCompared: make(map[string]bool),
+	}
+	for _, data := range []*export.Data{source, target} {
+		for resource := range data.Unavailable {
+			result.NotCompared[resource] = true
+		}
 	}
 
 	// Compare each resource type, skipping those not in the include list
@@ -58,10 +64,10 @@ func (d *Differ) Diff(source, target *export.Data, include []string) *CompareRes
 	if shouldInclude("integrations", include) {
 		result.Integrations = d.diffIntegrations(source.Integrations, target.Integrations)
 	}
-	if shouldInclude("teams", include) {
+	if shouldInclude("teams", include) && !result.NotCompared["teams"] {
 		result.Teams = d.diffTeams(source.Teams, target.Teams)
 	}
-	if shouldInclude("users", include) {
+	if shouldInclude("users", include) && !result.NotCompared["users"] {
 		result.Users = d.diffUsers(source.Users, target.Users)
 	}
 	// Note: automations are fetched via the collector's "automations" keyword but merged
@@ -143,7 +149,14 @@ func (d *Differ) diffIntegrations(source, target []api.Integration) ResourceDiff
 }
 
 func (d *Differ) diffTeams(source, target []api.Team) ResourceDiff {
-	return diffResources(toMaps(source), toMaps(target), "name")
+	normalize := func(teams []api.Team) []api.Team {
+		out := make([]api.Team, len(teams))
+		for i, team := range teams {
+			out[i] = export.WithEmptyDescription(team)
+		}
+		return out
+	}
+	return diffResources(toMaps(normalize(source)), toMaps(normalize(target)), "name")
 }
 
 func (d *Differ) diffUsers(source, target []api.User) ResourceDiff {

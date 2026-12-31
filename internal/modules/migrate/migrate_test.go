@@ -1018,6 +1018,41 @@ func TestExecute_StreamingEntitiesDryRunDiffsTeamsAndUsersAgainstTarget(t *testi
 	}
 }
 
+func TestExecute_UnreadableTargetUsersAreSkippedWithWarning(t *testing.T) {
+	orgServer := func(usersStatus int) *api.Client {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/auth/access_token":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			case r.URL.Path == "/users" && usersStatus != http.StatusOK:
+				http.Error(w, `{"ok":false}`, usersStatus)
+			case r.URL.Path == "/users":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "a@example.com"}}})
+			case r.URL.Path == "/blueprints/_user/entities/bulk":
+				t.Error("no user may be sent when the target's users can't be read")
+			default:
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+			}
+		}))
+		t.Cleanup(server.Close)
+		return api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	}
+
+	m := &Module{sourceClient: orgServer(http.StatusOK), targetClient: orgServer(http.StatusForbidden)}
+	for _, dryRun := range []bool{true, false} {
+		result, err := m.Execute(context.Background(), Options{DryRun: dryRun})
+		if err != nil {
+			t.Fatalf("dryRun=%v: %v", dryRun, err)
+		}
+		if result.UsersCreated != 0 || result.UsersUpdated != 0 {
+			t.Errorf("dryRun=%v: expected no users counted, got %d created and %d updated", dryRun, result.UsersCreated, result.UsersUpdated)
+		}
+		if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "Users were skipped") {
+			t.Errorf("dryRun=%v: expected one warning about users, got %v", dryRun, result.Warnings)
+		}
+	}
+}
+
 func TestExecute_DryRunCarriesCustomSystemBlueprintPatch(t *testing.T) {
 	sourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

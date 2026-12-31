@@ -5,6 +5,8 @@ import (
 	_ "embed"
 	"html/template"
 	"io"
+	"slices"
+	"strings"
 )
 
 //go:embed templates/report.html
@@ -71,6 +73,10 @@ func (f *HTMLFormatter) Format(result *CompareResult) error {
 		f.buildSection("Action Permissions", result.ActionPermissions),
 		f.buildSection("Entities", result.Entities),
 	}
+
+	data.Sections = slices.DeleteFunc(data.Sections, func(s HTMLSection) bool {
+		return result.NotCompared[strings.ToLower(s.Name)]
+	})
 
 	// Calculate totals
 	for _, s := range data.Sections {
