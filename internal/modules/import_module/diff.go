@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/port-labs/port-cli/internal/api"
 	"github.com/port-labs/port-cli/internal/modules/export"
@@ -46,6 +48,7 @@ type DiffResult struct {
 	BlueprintPermissions []PermissionsChange
 	ActionPermissions    []PermissionsChange
 	PagePermissions      []PermissionsChange
+	Warnings             []ValidationWarning
 }
 
 // DiffComparer compares import data with current organization state.
@@ -90,6 +93,7 @@ func (d *DiffComparer) Compare(ctx context.Context, importData *export.Data, opt
 	if shouldImport("page-permissions", opts.IncludeResources) {
 		result.PagePermissions = comparePermissions(currentData.PagePermissions, importData.PagePermissions)
 	}
+	result.Warnings = append(result.Warnings, madeOptionalWarnings(result.BlueprintsToUpdate, currentData.Blueprints)...)
 
 	return result, nil
 }
@@ -206,6 +210,34 @@ func blueprintMergeIsNoop(desired, current api.Blueprint) bool {
 	}
 	MergeBlueprintInto(merged, desired)
 	return resourcesEqual(merged, current, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"})
+}
+
+func madeOptionalWarnings(updates, currentBPs []api.Blueprint) []ValidationWarning {
+	currentByID := make(map[string]api.Blueprint, len(currentBPs))
+	for _, bp := range currentBPs {
+		id, _ := bp["identifier"].(string)
+		currentByID[id] = bp
+	}
+	var warnings []ValidationWarning
+	for _, bp := range updates {
+		id, _ := bp["identifier"].(string)
+		current, exists := currentByID[id]
+		if !exists || systemblueprints.PrefersPatchUpdate(id) {
+			continue
+		}
+		current = maps.Clone(current)
+		dropMovedItems(current, bp)
+		properties, relations := targetOnlyRequired(current, bp)
+		if names := append(properties, relations...); len(names) > 0 {
+			sort.Strings(names)
+			warnings = append(warnings, ValidationWarning{
+				Type:    "required_made_optional",
+				Message: fmt.Sprintf("Blueprint %s: required items that only the target defines become optional: %s", id, strings.Join(names, ", ")),
+				Details: names,
+			})
+		}
+	}
+	return warnings
 }
 
 // compareBlueprints compares import blueprints with current blueprints.

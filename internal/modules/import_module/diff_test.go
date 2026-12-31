@@ -2,6 +2,13 @@ package import_module
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/port-labs/port-cli/internal/api"
@@ -378,6 +385,76 @@ func TestCompareEntities_TargetOnlyValues(t *testing.T) {
 			}
 			if (result.EntitiesUpdated == 1) != tt.wantUpdate {
 				t.Errorf("stream import updated = %d; want update %v", result.EntitiesUpdated, tt.wantUpdate)
+			}
+		})
+	}
+}
+
+func TestExecute_TargetOnlyRequiredItemsBecomeOptionalWithWarning(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		t.Run(fmt.Sprintf("dryRun=%v", dryRun), func(t *testing.T) {
+			var mu sync.Mutex
+			stored := map[string]interface{}{
+				"identifier": "service",
+				"schema": map[string]interface{}{
+					"properties": map[string]interface{}{"shared": map[string]interface{}{"type": "string"}, "target_only": map[string]interface{}{"type": "string"}},
+					"required":   []interface{}{"shared", "target_only"},
+				},
+				"relations": map[string]interface{}{"target_rel": map[string]interface{}{"target": "service", "required": true}},
+			}
+			puts := 0
+			_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if authHandler(w, r) {
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []interface{}{stored}})
+				case r.Method == http.MethodPost && r.URL.Path == "/blueprints":
+					http.Error(w, `{"error":"identifier_taken"}`, http.StatusConflict)
+				case r.Method == http.MethodGet && r.URL.Path == "/blueprints/service":
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": stored})
+				case r.Method == http.MethodPut && r.URL.Path == "/blueprints/service":
+					puts++
+					stored = nil
+					json.NewDecoder(r.Body).Decode(&stored)
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": stored})
+				default:
+					json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+				}
+			})
+			inputPath := filepath.Join(t.TempDir(), "export.json")
+			if err := os.WriteFile(inputPath, []byte(`{"blueprints":[{"identifier":"service","schema":{"properties":{"shared":{"type":"string"}},"required":["shared"]},"relations":{"rel":{"target":"service","required":false}}}]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := Options{InputPath: inputPath, IncludeResources: []string{"blueprints"}, DryRun: dryRun}
+			result, err := (&Module{client: client}).Execute(context.Background(), opts)
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(result.Warnings) != 1 || result.Warnings[0].Type != "required_made_optional" || !reflect.DeepEqual(result.Warnings[0].Details, []string{"target_only", "target_rel"}) {
+				t.Errorf("expected one warning naming target_only and target_rel, got %v", result.Warnings)
+			}
+			if dryRun {
+				if puts != 0 {
+					t.Errorf("dry run sent %d updates", puts)
+				}
+				return
+			}
+			schema := stored["schema"].(map[string]interface{})
+			if _, kept := schema["properties"].(map[string]interface{})["target_only"]; !kept || !reflect.DeepEqual(schema["required"], []interface{}{"shared"}) {
+				t.Errorf("expected target_only to be kept as optional, got %v", schema)
+			}
+			rel, _ := stored["relations"].(map[string]interface{})["target_rel"].(map[string]interface{})
+			if rel == nil || rel["required"] != false {
+				t.Errorf("expected target_rel to be kept as optional, got %v", rel)
+			}
+			before := puts
+			result, err = (&Module{client: client}).Execute(context.Background(), opts)
+			if err != nil || puts != before || len(result.Warnings) != 0 {
+				t.Errorf("expected the second run to change nothing, got err=%v updates=%d warnings=%v", err, puts-before, result.Warnings)
 			}
 		})
 	}

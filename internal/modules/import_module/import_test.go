@@ -1700,8 +1700,8 @@ func TestImportBlueprints_SystemBlueprintUpdateKeepsTargetOnlyItems(t *testing.T
 	if size, _ := props["size"].(map[string]interface{}); size["type"] != "string" || props["target_only"] == nil {
 		t.Errorf("expected imported size and target-only property, got %v", props)
 	}
-	if !reflect.DeepEqual(schema["required"], []interface{}{"target_only"}) {
-		t.Errorf("expected target-only required entry kept, got %v", schema["required"])
+	if !reflect.DeepEqual(schema["required"], []interface{}{}) {
+		t.Errorf("expected the target-only property to become optional, got %v", schema["required"])
 	}
 	calcs, _ := putBody["calculationProperties"].(map[string]interface{})
 	if calcs["target_calc"] == nil || calcs["source_calc"] == nil {
@@ -1746,7 +1746,7 @@ func TestMergeBlueprintInto(t *testing.T) {
 			want:     api.Blueprint{"mirrorProperties": map[string]interface{}{"m": "x"}},
 		},
 		{
-			name: "merges schema properties and keeps required entries only for target-only properties",
+			name: "merges schema properties and makes target-only properties optional",
 			existing: api.Blueprint{"schema": map[string]interface{}{
 				"properties": props("shared", "target_only"),
 				"required":   []interface{}{"shared", "target_only"},
@@ -1757,7 +1757,7 @@ func TestMergeBlueprintInto(t *testing.T) {
 			}},
 			want: api.Blueprint{"schema": map[string]interface{}{
 				"properties": props("shared", "source_only", "target_only"),
-				"required":   []interface{}{"source_only", "target_only"},
+				"required":   []interface{}{"source_only"},
 			}},
 		},
 		{
@@ -1765,6 +1765,34 @@ func TestMergeBlueprintInto(t *testing.T) {
 			existing: api.Blueprint{"relations": map[string]interface{}{"t": "t"}, "schema": map[string]interface{}{"properties": props("p")}},
 			desired:  api.Blueprint{"relations": nil, "schema": nil},
 			want:     api.Blueprint{"relations": map[string]interface{}{"t": "t"}, "schema": map[string]interface{}{"properties": props("p")}},
+		},
+		{
+			name: "makes target-only required relations optional when desired sends relations",
+			existing: api.Blueprint{"identifier": "service", "relations": map[string]interface{}{
+				"target_only": map[string]interface{}{"target": "team", "required": true},
+				"shared":      map[string]interface{}{"target": "a", "required": true},
+			}},
+			desired: api.Blueprint{"relations": map[string]interface{}{"shared": map[string]interface{}{"target": "b", "required": true}}},
+			want: api.Blueprint{"identifier": "service", "relations": map[string]interface{}{
+				"target_only": map[string]interface{}{"target": "team", "required": false},
+				"shared":      map[string]interface{}{"target": "b", "required": true},
+			}},
+		},
+		{
+			name: "keeps relations Port requires on system blueprints",
+			existing: api.Blueprint{"identifier": "_rule", "relations": map[string]interface{}{
+				"scorecard": map[string]interface{}{"target": "_scorecard", "required": true},
+			}},
+			desired: api.Blueprint{"relations": map[string]interface{}{"custom": "c"}},
+			want: api.Blueprint{"identifier": "_rule", "relations": map[string]interface{}{
+				"scorecard": map[string]interface{}{"target": "_scorecard", "required": true}, "custom": "c",
+			}},
+		},
+		{
+			name:     "keeps an empty required list so that nothing looks changed",
+			existing: api.Blueprint{"schema": map[string]interface{}{"required": []interface{}{}}},
+			desired:  api.Blueprint{"schema": map[string]interface{}{}},
+			want:     api.Blueprint{"schema": map[string]interface{}{"required": []interface{}{}}},
 		},
 		{
 			name:     "does not repeat required entries desired already lists",

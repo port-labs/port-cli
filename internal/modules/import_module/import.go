@@ -156,6 +156,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(data, diffResult, opts)
+		result.Warnings = append(result.Warnings, diffResult.Warnings...)
 		if streamEntities {
 			importer := NewImporter(m.client)
 			if opts.ProgressCallback != nil {
@@ -185,6 +186,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("import failed: %w", err)
 	}
+	result.Warnings = append(result.Warnings, diffResult.Warnings...)
 	if streamEntities {
 		if err := importer.ImportEntitiesFromStream(ctx, opts.InputPath, opts, result, false); err != nil {
 			return nil, fmt.Errorf("streaming entity import failed: %w", err)
@@ -987,6 +989,13 @@ var keyedBlueprintSections = map[string]bool{
 // MergeBlueprintInto applies desired onto existing in place, keeping items that only existing has.
 func MergeBlueprintInto(existing, desired api.Blueprint) {
 	dropMovedItems(existing, desired)
+	_, optionalRelations := targetOnlyRequired(existing, desired)
+	for _, name := range optionalRelations {
+		relations := existing["relations"].(map[string]interface{})
+		relation := maps.Clone(relations[name].(map[string]interface{}))
+		relation["required"] = false
+		relations[name] = relation
+	}
 	for k, v := range desired {
 		switch {
 		case k == "schema":
@@ -1073,7 +1082,7 @@ func mergeKeyed(current, desired interface{}) interface{} {
 	return merged
 }
 
-// The target's required entries are kept only for properties that desired does not define.
+// The target's required list is not kept: see targetOnlyRequired.
 func mergeSchema(current, desired interface{}) interface{} {
 	if desired == nil {
 		return current
@@ -1083,38 +1092,45 @@ func mergeSchema(current, desired interface{}) interface{} {
 	if !curOK || !desOK {
 		return desired
 	}
-	merged := make(map[string]interface{}, len(des))
-	for k, v := range des {
-		merged[k] = v
-	}
-	desProps, _ := des["properties"].(map[string]interface{})
+	merged := maps.Clone(des)
 	if curProps, ok := cur["properties"]; ok {
-		if desProps == nil {
-			merged["properties"] = curProps
-		} else {
-			merged["properties"] = mergeKeyed(curProps, desProps)
-		}
+		merged["properties"] = mergeKeyed(curProps, des["properties"])
 	}
-	curReq, _ := cur["required"].([]interface{})
-	desReq, _ := des["required"].([]interface{})
-	required := append([]interface{}{}, desReq...)
-	listed := make(map[string]bool, len(desReq))
-	for _, r := range desReq {
-		if name, ok := r.(string); ok {
-			listed[name] = true
-		}
+	if _, ok := cur["required"]; ok && des["required"] == nil {
+		merged["required"] = []interface{}{}
 	}
-	for _, r := range curReq {
-		if name, ok := r.(string); ok && !listed[name] {
-			if _, defined := desProps[name]; !defined {
-				required = append(required, r)
+	return merged
+}
+
+// Items only the target requires become optional, because Port would reject the source's entities, which don't have them.
+func targetOnlyRequired(existing, desired api.Blueprint) (properties, relations []string) {
+	if _, ok := desired["schema"].(map[string]interface{}); ok {
+		schema, _ := existing["schema"].(map[string]interface{})
+		required, _ := schema["required"].([]interface{})
+		desiredProps := blueprintSectionItems(desired, "schema")
+		for _, r := range required {
+			if name, ok := r.(string); ok {
+				if _, defined := desiredProps[name]; !defined {
+					properties = append(properties, name)
+				}
 			}
 		}
 	}
-	if len(required) > 0 {
-		merged["required"] = required
+	id, _ := existing["identifier"].(string)
+	desiredRels := blueprintSectionItems(desired, "relations")
+	if len(desiredRels) == 0 || systemblueprints.IsKnown(id) {
+		return properties, nil
 	}
-	return merged
+	for name, relation := range blueprintSectionItems(existing, "relations") {
+		rel, _ := relation.(map[string]interface{})
+		if required, _ := rel["required"].(bool); !required {
+			continue
+		}
+		if _, defined := desiredRels[name]; !defined {
+			relations = append(relations, name)
+		}
+	}
+	return properties, relations
 }
 
 // updateBlueprintFieldsDirect updates a blueprint by merging in specific fields.

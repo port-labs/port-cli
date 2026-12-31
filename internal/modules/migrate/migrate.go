@@ -183,6 +183,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(diffResult)
+		addDiffWarnings(result, diffResult)
 		if streamEntities {
 			if err := m.migrateEntities(ctx, entityBlueprints, opts, result, true, cachedMatchedEntities); err != nil {
 				markMigrationStopped(result, diffResult, err)
@@ -197,6 +198,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to import to target: %w", err)
 	}
+	addDiffWarnings(result, diffResult)
 	if streamEntities {
 		if err := m.migrateEntities(ctx, entityBlueprints, opts, result, false, cachedMatchedEntities); err != nil {
 			markMigrationStopped(result, diffResult, err)
@@ -213,6 +215,12 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	}
 	result.DiffResult = diffResult
 	return result, nil
+}
+
+func addDiffWarnings(result *Result, diffResult *import_module.DiffResult) {
+	for _, w := range diffResult.Warnings {
+		result.Warnings = append(result.Warnings, w.Message)
+	}
 }
 
 func markMigrationStopped(result *Result, diffResult *import_module.DiffResult, err error) {

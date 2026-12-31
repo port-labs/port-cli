@@ -2404,3 +2404,34 @@ func TestImportToTarget_BlueprintUpdateKeepsTargetOnlyItems(t *testing.T) {
 		}
 	}
 }
+
+func TestExecute_DryRunWarnsWhenTargetOnlyRequiredPropertyBecomesOptional(t *testing.T) {
+	newOrg := func(schema map[string]interface{}) *api.Client {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth/access_token":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			case "/blueprints":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service", "schema": schema}}})
+			default:
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+			}
+		}))
+		t.Cleanup(server.Close)
+		return api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	}
+	m := &Module{
+		sourceClient: newOrg(map[string]interface{}{"properties": map[string]interface{}{}}),
+		targetClient: newOrg(map[string]interface{}{
+			"properties": map[string]interface{}{"target_only": map[string]interface{}{"type": "string"}},
+			"required":   []interface{}{"target_only"},
+		}),
+	}
+	result, err := m.Execute(context.Background(), Options{DryRun: true, IncludeResources: []string{"blueprints"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "target_only") {
+		t.Errorf("expected one warning naming target_only, got %v", result.Warnings)
+	}
+}
