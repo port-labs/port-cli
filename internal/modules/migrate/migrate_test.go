@@ -2532,3 +2532,44 @@ func TestExecute_DryRunWarnsWhenTargetOnlyRequiredPropertyBecomesOptional(t *tes
 		t.Errorf("expected one warning naming target_only, got %v", result.Warnings)
 	}
 }
+
+func TestMigrateEntities_RecordsOneErrorPerFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Reading "gone" fails and cancels, so the relation phase queued for "service" fails too.
+	sourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		cancel()
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer sourceServer.Close()
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service"}, {"identifier": "gone"}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 0, "entities": []interface{}{}, "errors": []interface{}{}})
+		}
+	}))
+	defer targetServer.Close()
+
+	m := &Module{
+		sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: sourceServer.URL}),
+		targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: targetServer.URL}),
+	}
+	cached := map[string][]api.Entity{
+		"service": {{"identifier": "svc-1", "blueprint": "service", "relations": map[string]interface{}{"friend": "svc-1"}}},
+	}
+	result := &Result{}
+	if err := m.migrateEntities(ctx, []api.Blueprint{{"identifier": "service"}, {"identifier": "gone"}}, Options{}, result, false, cached); err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(result.Errors) != 2 || !strings.HasPrefix(result.Errors[0], "entities gone:") || !strings.HasPrefix(result.Errors[1], "entity relations service:") {
+		t.Errorf("expected one error for each failure, got %q", result.Errors)
+	}
+}
