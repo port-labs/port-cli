@@ -761,6 +761,103 @@ func TestExecute_StreamsEntitiesBlueprintByBlueprint(t *testing.T) {
 	}
 }
 
+func TestMigrateEntities_CreatesAllEntitiesBeforeRelations(t *testing.T) {
+	type bulkCall struct {
+		blueprint string
+		upsert    string
+	}
+	var mu sync.Mutex
+	var calls []bulkCall
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{
+				{"identifier": "account"},
+				{"identifier": "service", "relations": map[string]interface{}{
+					"account": map[string]interface{}{"target": "account", "required": true},
+					"domain":  map[string]interface{}{"target": "domain"},
+				}},
+				{"identifier": "domain"},
+			}})
+		case strings.HasSuffix(r.URL.Path, "/entities-count"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 0})
+		case strings.HasSuffix(r.URL.Path, "/entities/bulk"):
+			bp := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/blueprints/"), "/entities/bulk")
+			mu.Lock()
+			calls = append(calls, bulkCall{bp, r.URL.Query().Get("upsert")})
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": []interface{}{}})
+		case strings.HasSuffix(r.URL.Path, "/entities"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer targetServer.Close()
+
+	m := &Module{targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: targetServer.URL})}
+	blueprints := []api.Blueprint{{"identifier": "service"}, {"identifier": "domain"}, {"identifier": "account"}}
+	cached := map[string][]api.Entity{
+		"service": {{"identifier": "svc-1", "blueprint": "service", "relations": map[string]interface{}{"account": "acc-1", "domain": "dom-1"}}},
+		"domain":  {{"identifier": "dom-1", "blueprint": "domain"}},
+		"account": {{"identifier": "acc-1", "blueprint": "account"}},
+	}
+	result := &Result{}
+	if err := m.migrateEntities(context.Background(), blueprints, Options{}, result, false, cached); err != nil {
+		t.Fatalf("migrateEntities error: %v (errors: %v)", err, result.Errors)
+	}
+
+	var order []string
+	for _, call := range calls {
+		order = append(order, call.blueprint+":"+call.upsert)
+	}
+	want := "account:false,service:false,domain:false,service:true"
+	if strings.Join(order, ",") != want {
+		t.Errorf("expected bulk calls %s (required target first, relations after all creates), got %s", want, strings.Join(order, ","))
+	}
+}
+
+func TestMigrateEntities_RelationFailureIsReported(t *testing.T) {
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service"}}})
+		case strings.HasSuffix(r.URL.Path, "/entities-count"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 0})
+		case strings.HasSuffix(r.URL.Path, "/entities/bulk") && r.URL.Query().Get("upsert") == "true":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": false, "error": "not_found", "message": "Entity dom-1 was not found"})
+		case strings.HasSuffix(r.URL.Path, "/entities/bulk"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "errors": []interface{}{}})
+		case strings.HasSuffix(r.URL.Path, "/entities"):
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer targetServer.Close()
+
+	m := &Module{targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: targetServer.URL})}
+	cached := map[string][]api.Entity{
+		"service": {{"identifier": "svc-1", "blueprint": "service", "relations": map[string]interface{}{"domain": "dom-1"}}},
+	}
+	result := &Result{}
+	if err := m.migrateEntities(context.Background(), []api.Blueprint{{"identifier": "service"}}, Options{}, result, false, cached); err != nil {
+		t.Fatalf("relation failures are per-entity and must not fail the migration: %v", err)
+	}
+
+	if result.EntitiesCreated != 1 {
+		t.Errorf("expected the entity to be created before its relations failed, got %d created", result.EntitiesCreated)
+	}
+	if len(result.Errors) == 0 || !strings.Contains(strings.Join(result.Errors, "\n"), "svc-1") {
+		t.Errorf("expected the failed relation update of svc-1 to be reported, got %v", result.Errors)
+	}
+}
+
 func TestExecute_StreamingEntityReadErrorStopsMigration(t *testing.T) {
 	sourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -2433,5 +2530,46 @@ func TestExecute_DryRunWarnsWhenTargetOnlyRequiredPropertyBecomesOptional(t *tes
 	}
 	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "target_only") {
 		t.Errorf("expected one warning naming target_only, got %v", result.Warnings)
+	}
+}
+
+func TestMigrateEntities_RecordsOneErrorPerFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Reading "gone" fails and cancels, so the relation phase queued for "service" fails too.
+	sourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/access_token" {
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		cancel()
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer sourceServer.Close()
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service"}, {"identifier": "gone"}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "count": 0, "entities": []interface{}{}, "errors": []interface{}{}})
+		}
+	}))
+	defer targetServer.Close()
+
+	m := &Module{
+		sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: sourceServer.URL}),
+		targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: targetServer.URL}),
+	}
+	cached := map[string][]api.Entity{
+		"service": {{"identifier": "svc-1", "blueprint": "service", "relations": map[string]interface{}{"friend": "svc-1"}}},
+	}
+	result := &Result{}
+	if err := m.migrateEntities(ctx, []api.Blueprint{{"identifier": "service"}, {"identifier": "gone"}}, Options{}, result, false, cached); err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(result.Errors) != 2 || !strings.HasPrefix(result.Errors[0], "entities gone:") || !strings.HasPrefix(result.Errors[1], "entity relations service:") {
+		t.Errorf("expected one error for each failure, got %q", result.Errors)
 	}
 }

@@ -2217,12 +2217,9 @@ func TestBulkUpsertEntities_AllSucceed(t *testing.T) {
 	}
 
 	result := &Result{}
-	successful := make(map[string]bool)
-	var successMu sync.Mutex
-	count := 0
-	var progressMu sync.Mutex
+	progress := &phaseProgress{name: "Test", total: len(entities)}
 
-	importer.bulkUpsertEntities(context.Background(), entities, false, result, successful, &successMu, "Test", len(entities), &count, &progressMu)
+	importer.bulkUpsertEntities(context.Background(), entities, &entityPhase{progress: progress, result: result, queue: newRelationQueue()})
 
 	if len(bulkPaths) != 2 {
 		t.Errorf("expected 2 bulk calls, got %d", len(bulkPaths))
@@ -2233,8 +2230,8 @@ func TestBulkUpsertEntities_AllSucceed(t *testing.T) {
 	if result.EntitiesUpdated != 0 {
 		t.Errorf("expected EntitiesUpdated=0, got %d", result.EntitiesUpdated)
 	}
-	if len(successful) != 25 {
-		t.Errorf("expected 25 successful entities, got %d", len(successful))
+	if progress.processed != 25 {
+		t.Errorf("expected 25 processed entities, got %d", progress.processed)
 	}
 }
 
@@ -2278,12 +2275,9 @@ func TestBulkUpsertEntities_ConflictsRetried(t *testing.T) {
 	}
 
 	result := &Result{}
-	successful := make(map[string]bool)
-	var successMu sync.Mutex
-	count := 0
-	var progressMu sync.Mutex
+	progress := &phaseProgress{name: "Test", total: len(entities)}
 
-	importer.bulkUpsertEntities(context.Background(), entities, false, result, successful, &successMu, "Test", len(entities), &count, &progressMu)
+	importer.bulkUpsertEntities(context.Background(), entities, &entityPhase{progress: progress, result: result, queue: newRelationQueue()})
 
 	if callCount != 2 {
 		t.Errorf("expected 2 bulk calls (original + retry), got %d", callCount)
@@ -2294,8 +2288,8 @@ func TestBulkUpsertEntities_ConflictsRetried(t *testing.T) {
 	if result.EntitiesUpdated != 1 {
 		t.Errorf("expected EntitiesUpdated=1, got %d", result.EntitiesUpdated)
 	}
-	if len(successful) != 2 {
-		t.Errorf("expected 2 successful entities, got %d", len(successful))
+	if progress.processed != 2 {
+		t.Errorf("expected 2 processed entities, got %d", progress.processed)
 	}
 }
 
@@ -2409,5 +2403,56 @@ func TestImportEntities_UsesBulkForBothPhases(t *testing.T) {
 	}
 	if !phaseNames["Entities Phase 2 (relations)"] {
 		t.Error("progress must report 'Entities Phase 2 (relations)'")
+	}
+}
+
+func TestImportEntities_KeepsRequiredRelationsAndOrdersTargetsFirst(t *testing.T) {
+	var calls []bulkCall
+	client := bulkRecordingServer(t, []map[string]interface{}{
+		{"identifier": "zone"},
+		{"identifier": "service", "relations": map[string]interface{}{
+			"zone":   map[string]interface{}{"target": "zone", "required": true},
+			"domain": map[string]interface{}{"target": "domain"},
+		}},
+		{"identifier": "node", "relations": map[string]interface{}{
+			"parent": map[string]interface{}{"target": "node", "required": true},
+		}},
+	}, &calls)
+
+	entities := []api.Entity{
+		{"identifier": "svc-1", "blueprint": "service", "relations": map[string]interface{}{"zone": "zone-1", "domain": "dom-1"}},
+		{"identifier": "svc-2", "blueprint": "service", "relations": map[string]interface{}{"zone": "zone-1"}},
+		{"identifier": "leaf", "blueprint": "node", "relations": map[string]interface{}{"parent": "root"}},
+		{"identifier": "root", "blueprint": "node", "relations": map[string]interface{}{"parent": "root"}},
+		{"identifier": "zone-1", "blueprint": "zone"},
+	}
+	if err := NewImporter(client).ImportEntities(context.Background(), entities, false, &Result{}); err != nil {
+		t.Fatalf("ImportEntities error: %v", err)
+	}
+
+	var creates []string
+	var relationUpdates []string
+	for _, call := range calls {
+		for _, e := range call.entities {
+			id := fmt.Sprint(e["identifier"])
+			if call.upsert == "true" {
+				relationUpdates = append(relationUpdates, id)
+				continue
+			}
+			creates = append(creates, id)
+			if id == "svc-1" && !reflect.DeepEqual(e["relations"], map[string]interface{}{"zone": "zone-1"}) {
+				t.Errorf("expected only the required relation on create, got %v", e["relations"])
+			}
+		}
+	}
+	position := map[string]int{}
+	for idx, id := range creates {
+		position[id] = idx
+	}
+	if len(creates) != len(entities) || position["zone-1"] > position["svc-1"] || position["root"] > position["leaf"] {
+		t.Errorf("expected zone-1 before services and root before leaf, got creates %v", creates)
+	}
+	if !reflect.DeepEqual(relationUpdates, []string{"svc-1"}) {
+		t.Errorf("expected a relation update only for svc-1, got %v", relationUpdates)
 	}
 }

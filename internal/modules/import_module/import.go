@@ -3,6 +3,7 @@ package import_module
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -340,42 +341,38 @@ func isProtectedBlueprint(blueprintID string, includeRuleResults bool) bool {
 	return false
 }
 
-// blueprintRelatesToInheritedOwnership checks if a blueprint has ANY relation to a blueprint with inherited ownership.
-// This is used to skip all entities from such blueprints, since Port will reject them.
-func blueprintRelatesToInheritedOwnership(blueprintID string, inheritedOwnershipBPs map[string]bool, relationTargets map[string]map[string]string) bool {
-	// Get the relation targets for this blueprint
-	bpRelations, ok := relationTargets[blueprintID]
-	if !ok {
-		return false
-	}
-
-	// Check if any relation targets an inherited ownership blueprint
-	for _, targetBP := range bpRelations {
-		if inheritedOwnershipBPs[targetBP] {
-			return true
+// Port computes the team of inherited-ownership entities and rejects an explicit value.
+func withoutTeam(entity api.Entity) api.Entity {
+	stripped := make(api.Entity, len(entity))
+	for k, v := range entity {
+		if k != "team" {
+			stripped[k] = v
 		}
 	}
-
-	return false
+	return stripped
 }
 
-// detectInheritedOwnershipBlueprints fetches blueprints and returns:
+// detectInheritedOwnershipBlueprints fetches the target blueprints and returns:
 // 1. A set of blueprint IDs that have inherited ownership enabled
-// 2. A map of blueprintID -> relationName -> targetBlueprintID for all blueprints
+// 2. A map of blueprintID -> relationName -> targetBlueprintID for required relations
 func (i *Importer) detectInheritedOwnershipBlueprints(ctx context.Context) (map[string]bool, map[string]map[string]string) {
 	inheritedOwnership := make(map[string]bool)
-	relationTargets := make(map[string]map[string]string)
+	requiredRelations := make(map[string]map[string]string)
 
 	blueprints, err := i.client.GetBlueprints(ctx)
 	if err != nil {
 		// If we can't fetch blueprints, return empty maps and let errors occur naturally
-		return inheritedOwnership, relationTargets
+		return inheritedOwnership, requiredRelations
 	}
 
 	for _, bp := range blueprints {
 		id, ok := bp["identifier"].(string)
 		if !ok || id == "" {
 			continue
+		}
+
+		if ownership, ok := bp["ownership"].(map[string]interface{}); ok && ownership["type"] == "Inherited" {
+			inheritedOwnership[id] = true
 		}
 
 		// Check for teamInheritance field with inheritOwnership property
@@ -390,20 +387,21 @@ func (i *Importer) detectInheritedOwnershipBlueprints(ctx context.Context) (map[
 			inheritedOwnership[id] = true
 		}
 
-		// Extract relation targets for this blueprint
 		if relations, ok := bp["relations"].(map[string]interface{}); ok {
-			relationTargets[id] = make(map[string]string)
 			for relName, relDef := range relations {
-				if relMap, ok := relDef.(map[string]interface{}); ok {
-					if target, ok := relMap["target"].(string); ok {
-						relationTargets[id][relName] = target
+				relMap, _ := relDef.(map[string]interface{})
+				target, _ := relMap["target"].(string)
+				if required, _ := relMap["required"].(bool); required && target != "" {
+					if requiredRelations[id] == nil {
+						requiredRelations[id] = make(map[string]string)
 					}
+					requiredRelations[id][relName] = target
 				}
 			}
 		}
 	}
 
-	return inheritedOwnership, relationTargets
+	return inheritedOwnership, requiredRelations
 }
 
 // Importer handles importing data to Port with proper dependency ordering.
@@ -1247,116 +1245,100 @@ func (i *Importer) importSidebarPipeline(ctx context.Context, pipeline []Sidebar
 }
 
 // ImportEntities imports entities with two-phase bulk approach.
-// Phase 1: bulk upsert all entities with relations stripped.
-// Phase 2: bulk upsert entities that have relations (upsert=true, entities exist from Phase 1).
+// Phase 1: bulk create all entities with only their required relations, blueprint by blueprint,
+// targets of required relations first. Existing entities with other relations are left as they are.
+// Phase 2: bulk upsert the complete entities that have other relations.
 func (i *Importer) ImportEntities(ctx context.Context, entities []api.Entity, includeRuleResults bool, result *Result) error {
 	if len(entities) == 0 {
 		return nil
 	}
 
-	// Fetch blueprints to detect those with inherited ownership and build relation target map
-	inheritedOwnershipBPs, relationTargets := i.detectInheritedOwnershipBlueprints(ctx)
+	inheritedOwnershipBPs, requiredRelations := i.detectInheritedOwnershipBlueprints(ctx)
 
-	// Build set of blueprints that relate to inherited ownership blueprints
-	blueprintsToSkip := make(map[string]bool)
-	for bpID := range relationTargets {
-		if blueprintRelatesToInheritedOwnership(bpID, inheritedOwnershipBPs, relationTargets) {
-			blueprintsToSkip[bpID] = true
-		}
-	}
-
-	// Filter out entities that:
-	// 1. Belong to protected system blueprints
-	// 2. Belong to blueprints with inherited ownership
-	// 3. Belong to blueprints that have relations to inherited ownership blueprints
-	filteredEntities := make([]api.Entity, 0, len(entities))
+	// Filter out entities of protected system blueprints.
+	byBlueprint := make(map[string][]api.Entity)
+	var blueprintIDs []string
 	protectedSkipped := 0
-	inheritedOwnershipSkipped := 0
+	total := 0
 	for _, entity := range entities {
 		blueprintID, _ := entity["blueprint"].(string)
+		entityID, _ := entity["identifier"].(string)
+		if blueprintID == "" || entityID == "" {
+			continue
+		}
 		if isProtectedBlueprint(blueprintID, includeRuleResults) {
 			protectedSkipped++
 			continue
 		}
 		if inheritedOwnershipBPs[blueprintID] {
-			inheritedOwnershipSkipped++
-			continue
+			entity = withoutTeam(entity)
 		}
-		// Check if blueprint has relations to inherited ownership blueprints
-		if blueprintsToSkip[blueprintID] {
-			inheritedOwnershipSkipped++
-			continue
+		if _, seen := byBlueprint[blueprintID]; !seen {
+			blueprintIDs = append(blueprintIDs, blueprintID)
 		}
 		if blueprintID == "_user" {
 			entity = withoutUserStatus(entity)
 		}
-		filteredEntities = append(filteredEntities, entity)
+		byBlueprint[blueprintID] = append(byBlueprint[blueprintID], entity)
+		total++
 	}
 
 	skippedMsg := ""
-	if protectedSkipped > 0 || inheritedOwnershipSkipped > 0 {
-		parts := []string{}
-		if protectedSkipped > 0 {
-			parts = append(parts, fmt.Sprintf("%d protected", protectedSkipped))
-		}
-		if inheritedOwnershipSkipped > 0 {
-			parts = append(parts, fmt.Sprintf("%d inherited-ownership", inheritedOwnershipSkipped))
-		}
-		skippedMsg = fmt.Sprintf(" (skipped %s)", strings.Join(parts, ", "))
+	if protectedSkipped > 0 {
+		skippedMsg = fmt.Sprintf(" (skipped %d protected)", protectedSkipped)
 	}
 
-	total := len(filteredEntities)
+	// Phase 1: Bulk create all entities with only their required relations
+	phaseName := "Entities Phase 1"
+	i.reportProgress(phaseName+skippedMsg, 0, total)
+	createProgress := &phaseProgress{name: phaseName, total: total}
 
-	// Separate entities with and without relations
-	entitiesWithRelations := make([]api.Entity, 0)
-	for _, entity := range filteredEntities {
-		if HasEntityRelations(entity) {
-			entitiesWithRelations = append(entitiesWithRelations, entity)
+	var created, existing []api.Entity
+	for _, blueprintID := range orderByRequiredRelations(blueprintIDs, requiredRelations) {
+		bpEntities := byBlueprint[blueprintID]
+		phase := &entityPhase{
+			progress: createProgress,
+			result:   result,
+			required: requiredRelations,
+			queue:    newRelationQueue(),
 		}
-	}
-
-	// Phase 1: Bulk upsert all entities with relations stripped
-	i.reportProgress(fmt.Sprintf("Entities Phase 1%s", skippedMsg), 0, total)
-	processedCount := 0
-	var progressMu sync.Mutex
-	successfulEntities := make(map[string]bool)
-	var successMu sync.Mutex
-
-	strippedEntities := make([]api.Entity, 0, len(filteredEntities))
-	for _, entity := range filteredEntities {
-		bp, ok1 := entity["blueprint"].(string)
-		id, ok2 := entity["identifier"].(string)
-		if !ok1 || !ok2 || bp == "" || id == "" {
-			continue
+		err := forEachCreateLevel(blueprintID, requiredRelations[blueprintID], func(yield func(api.Entity) error) error {
+			for _, entity := range bpEntities {
+				if err := yield(entity); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, func(level map[string]bool) error {
+			inLevel := make([]api.Entity, 0, len(bpEntities))
+			for _, entity := range bpEntities {
+				if entityID, _ := entity["identifier"].(string); level == nil || level[entityID] {
+					inLevel = append(inLevel, entity)
+				}
+			}
+			i.bulkUpsertEntities(ctx, inLevel, phase)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		strippedEntities = append(strippedEntities, StripEntityRelations(entity))
-	}
-
-	i.bulkUpsertEntities(ctx, strippedEntities, false, result, successfulEntities, &successMu, "Entities Phase 1", total, &processedCount, &progressMu)
-
-	// Phase 2: Bulk update entities with relations (upsert=true — known to exist from Phase 1)
-	if len(entitiesWithRelations) > 0 {
-		phase2Total := len(entitiesWithRelations)
-		i.reportProgress("Entities Phase 2 (relations)", 0, phase2Total)
-		phase2Count := 0
-		var phase2ProgressMu sync.Mutex
-
-		// Filter to entities that succeeded in Phase 1
-		successfulWithRelations := make([]api.Entity, 0, len(entitiesWithRelations))
-		for _, entity := range entitiesWithRelations {
-			blueprintID, _ := entity["blueprint"].(string)
+		for _, entity := range bpEntities {
 			entityID, _ := entity["identifier"].(string)
-			key := fmt.Sprintf("%s:%s", blueprintID, entityID)
-			successMu.Lock()
-			ok := successfulEntities[key]
-			successMu.Unlock()
-			if ok {
-				successfulWithRelations = append(successfulWithRelations, entity)
+			if phase.queue.created[entityID] {
+				created = append(created, entity)
+			} else if phase.queue.existing[entityID] {
+				existing = append(existing, entity)
 			}
 		}
+	}
 
-		// Pass result=nil to skip double-counting (entities were counted in Phase 1)
-		i.bulkUpsertEntities(ctx, successfulWithRelations, true, nil, nil, &successMu, "Entities Phase 2 (relations)", phase2Total, &phase2Count, &phase2ProgressMu)
+	// Phase 2: Bulk upsert the complete entities that have other relations
+	if relationTotal := len(created) + len(existing); relationTotal > 0 {
+		progress := &phaseProgress{name: "Entities Phase 2 (relations)", total: relationTotal}
+		i.reportProgress(progress.name, 0, relationTotal)
+		// Created entities were counted in Phase 1.
+		i.bulkUpsertEntities(ctx, created, &entityPhase{progress: progress})
+		i.bulkUpsertEntities(ctx, existing, &entityPhase{progress: progress, result: result, required: requiredRelations})
 	}
 
 	return nil
@@ -1369,128 +1351,179 @@ func (i *Importer) postEntityBulk(ctx context.Context, blueprintID string, entit
 	return i.client.BulkUpsertEntities(ctx, blueprintID, entities, upsert)
 }
 
+type phaseProgress struct {
+	name      string
+	total     int
+	mu        sync.Mutex
+	processed int
+}
+
+func (i *Importer) advance(p *phaseProgress, count int) {
+	p.mu.Lock()
+	p.processed += count
+	processed := p.processed
+	p.mu.Unlock()
+	if processed%100 == 0 || processed >= p.total {
+		i.reportProgress(p.name, processed, p.total)
+	}
+}
+
+// relationQueue holds the identifiers of a blueprint's entities that the relation phase still has to send.
+type relationQueue struct {
+	mu       sync.Mutex
+	created  map[string]bool
+	existing map[string]bool // left untouched so far, so not counted yet
+}
+
+func newRelationQueue() *relationQueue {
+	return &relationQueue{created: make(map[string]bool), existing: make(map[string]bool)}
+}
+
+func (q *relationQueue) addCreated(entityID string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.created[entityID] = true
+	delete(q.existing, entityID)
+}
+
+// An entity listed twice in the source conflicts with its own first copy, which stays queued as created.
+func (q *relationQueue) addExisting(entityID string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.created[entityID] {
+		q.existing[entityID] = true
+	}
+}
+
+// entityPhase is one pass over entities: the create phase when queue is set, otherwise the relation phase.
+type entityPhase struct {
+	progress *phaseProgress
+	result   *Result                      // nil when the entities were already counted
+	required map[string]map[string]string // blueprint -> required relation -> target
+	queue    *relationQueue
+}
+
 // processBulkChunk sends one batch of entities for a single blueprint to the bulk endpoint.
-// When upsert=false, 409 conflicts are collected and retried with upsert=true.
-// result may be nil to skip created/updated counting (used in Phase 2 to avoid double-counting).
-func (i *Importer) processBulkChunk(
-	ctx context.Context,
-	blueprintID string,
-	chunk []api.Entity,
-	upsert bool,
-	result *Result,
-	successfulEntities map[string]bool,
-	successMu *sync.Mutex,
-	phaseName string,
-	total int,
-	processedCount *int,
-	progressMu *sync.Mutex,
-) {
-	bulkErrs, err := i.postEntityBulk(ctx, blueprintID, chunk, upsert)
-	if err != nil {
-		i.mu.Lock()
-		for _, e := range chunk {
-			id, _ := e["identifier"].(string)
-			i.errors.Add(err, "entity", id)
+// In the create phase, entities that already exist (409) are updated right away, or queued for
+// the relation phase when they have optional relations: updating them without would remove those.
+// In the relation phase, existing entities that Port rejects are updated without their optional relations.
+func (i *Importer) processBulkChunk(ctx context.Context, blueprintID string, chunk []api.Entity, phase *entityPhase) {
+	defer i.advance(phase.progress, len(chunk))
+
+	creating := phase.queue != nil
+	payload := chunk
+	if creating {
+		payload = make([]api.Entity, len(chunk))
+		for idx, entity := range chunk {
+			payload[idx] = stripOptionalRelations(entity, phase.required[blueprintID])
 		}
-		i.mu.Unlock()
-		progressMu.Lock()
-		*processedCount += len(chunk)
-		progressMu.Unlock()
+	}
+	errByID, ok := i.sendEntityBulk(ctx, blueprintID, payload, !creating)
+	if !ok {
 		return
 	}
 
-	errByID := make(map[string]api.BulkEntityError, len(bulkErrs))
-	for _, be := range bulkErrs {
-		errByID[be.Identifier] = be
-	}
-
-	created := 0
-	var conflicts []api.Entity
-
-	for _, entity := range chunk {
+	created, updated := 0, 0
+	var conflicts, rejected []api.Entity
+	for idx, entity := range chunk {
 		id, _ := entity["identifier"].(string)
-		if bErr, failed := errByID[id]; failed {
-			if int(bErr.StatusCode) == 409 && !upsert {
-				conflicts = append(conflicts, entity)
-			} else {
-				i.mu.Lock()
-				i.errors.Add(fmt.Errorf("%s", bErr.Message), "entity", id)
-				i.mu.Unlock()
-			}
-		} else {
+		bulkErr, failed := errByID[id]
+		needsRelations := creating && hasOptionalRelations(entity, phase.required[blueprintID])
+		switch {
+		case !failed && !creating:
+			updated++
+		case !failed:
 			created++
-			if successfulEntities != nil {
-				successMu.Lock()
-				successfulEntities[fmt.Sprintf("%s:%s", blueprintID, id)] = true
-				successMu.Unlock()
+			if needsRelations {
+				phase.queue.addCreated(id)
 			}
+		case !creating && phase.result != nil:
+			rejected = append(rejected, entity)
+		case !creating || int(bulkErr.StatusCode) != 409:
+			i.addEntityError(fmt.Errorf("%s", bulkErr.Message), id)
+		case needsRelations:
+			phase.queue.addExisting(id)
+		default:
+			conflicts = append(conflicts, payload[idx])
 		}
 	}
 
-	updated := 0
 	if len(conflicts) > 0 {
-		retryErrs, retryErr := i.postEntityBulk(ctx, blueprintID, conflicts, true)
-		if retryErr != nil {
-			i.mu.Lock()
-			for _, e := range conflicts {
-				id, _ := e["identifier"].(string)
-				i.errors.Add(retryErr, "entity", id)
-			}
-			i.mu.Unlock()
-		} else {
-			retryErrByID := make(map[string]api.BulkEntityError, len(retryErrs))
-			for _, re := range retryErrs {
-				retryErrByID[re.Identifier] = re
-			}
+		if errByID, ok := i.sendEntityBulk(ctx, blueprintID, conflicts, true); ok {
 			for _, entity := range conflicts {
 				id, _ := entity["identifier"].(string)
-				if rErr, failed := retryErrByID[id]; failed {
-					i.mu.Lock()
-					i.errors.Add(fmt.Errorf("%s", rErr.Message), "entity", id)
-					i.mu.Unlock()
+				if bulkErr, failed := errByID[id]; failed {
+					i.addEntityError(fmt.Errorf("%s", bulkErr.Message), id)
 				} else {
 					updated++
-					if successfulEntities != nil {
-						successMu.Lock()
-						successfulEntities[fmt.Sprintf("%s:%s", blueprintID, id)] = true
-						successMu.Unlock()
-					}
 				}
 			}
 		}
 	}
 
-	if result != nil {
-		i.mu.Lock()
-		result.EntitiesCreated += created
-		result.EntitiesUpdated += updated
-		i.mu.Unlock()
+	if len(rejected) > 0 {
+		updated += i.updateWithoutOptionalRelations(ctx, blueprintID, rejected, phase.required[blueprintID], errByID)
 	}
 
-	progressMu.Lock()
-	*processedCount += len(chunk)
-	cur := *processedCount
-	progressMu.Unlock()
-
-	if cur%100 == 0 || cur >= total {
-		i.reportProgress(phaseName, cur, total)
+	if phase.result != nil {
+		i.mu.Lock()
+		phase.result.EntitiesCreated += created
+		phase.result.EntitiesUpdated += updated
+		i.mu.Unlock()
 	}
 }
 
+// updateWithoutOptionalRelations saves the other changes of rejected entities, still reports why Port
+// rejected them, and returns how many it updated.
+func (i *Importer) updateWithoutOptionalRelations(ctx context.Context, blueprintID string, entities []api.Entity, required map[string]string, rejections map[string]api.BulkEntityError) int {
+	payload := make([]api.Entity, len(entities))
+	for idx, entity := range entities {
+		payload[idx] = stripOptionalRelations(entity, required)
+	}
+	bulkErrs, err := i.client.BulkMergeEntities(ctx, blueprintID, payload)
+	failed := make(map[string]bool, len(bulkErrs))
+	for _, bulkErr := range bulkErrs {
+		failed[bulkErr.Identifier] = true
+	}
+
+	updated := 0
+	for _, entity := range entities {
+		id, _ := entity["identifier"].(string)
+		message := rejections[id].Message
+		if err == nil && !failed[id] {
+			updated++
+			message = "updated without its relations: " + message
+		}
+		i.addEntityError(errors.New(message), id)
+	}
+	return updated
+}
+
+// sendEntityBulk returns the per-entity errors, or false when the whole request failed.
+func (i *Importer) sendEntityBulk(ctx context.Context, blueprintID string, entities []api.Entity, upsert bool) (map[string]api.BulkEntityError, bool) {
+	bulkErrs, err := i.postEntityBulk(ctx, blueprintID, entities, upsert)
+	if err != nil {
+		for _, e := range entities {
+			id, _ := e["identifier"].(string)
+			i.addEntityError(err, id)
+		}
+		return nil, false
+	}
+	errByID := make(map[string]api.BulkEntityError, len(bulkErrs))
+	for _, be := range bulkErrs {
+		errByID[be.Identifier] = be
+	}
+	return errByID, true
+}
+
+func (i *Importer) addEntityError(err error, entityID string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.errors.Add(err, "entity", entityID)
+}
+
 // bulkUpsertEntities sends entities to the bulk endpoint in batches, grouped by blueprint.
-// result may be nil to skip counting (used in Phase 2).
-func (i *Importer) bulkUpsertEntities(
-	ctx context.Context,
-	entities []api.Entity,
-	upsert bool,
-	result *Result,
-	successfulEntities map[string]bool,
-	successMu *sync.Mutex,
-	phaseName string,
-	total int,
-	processedCount *int,
-	progressMu *sync.Mutex,
-) {
+func (i *Importer) bulkUpsertEntities(ctx context.Context, entities []api.Entity, phase *entityPhase) {
 	byBlueprint := make(map[string][]api.Entity)
 	for _, e := range entities {
 		bp, _ := e["blueprint"].(string)
@@ -1505,13 +1538,9 @@ func (i *Importer) bulkUpsertEntities(
 		bp := blueprint
 		ents := bpEnts
 		for start := 0; start < len(ents); start += EntityBulkBatchSize {
-			end := start + EntityBulkBatchSize
-			if end > len(ents) {
-				end = len(ents)
-			}
-			chunk := ents[start:end]
+			chunk := ents[start:min(start+EntityBulkBatchSize, len(ents))]
 			pool.Go(func() {
-				i.processBulkChunk(ctx, bp, chunk, upsert, result, successfulEntities, successMu, phaseName, total, processedCount, progressMu)
+				i.processBulkChunk(ctx, bp, chunk, phase)
 			})
 		}
 	}

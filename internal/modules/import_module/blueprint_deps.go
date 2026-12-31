@@ -677,12 +677,3 @@ func StripEntityRelations(entity api.Entity) api.Entity {
 	}
 	return stripped
 }
-
-// HasEntityRelations checks if an entity has any relation values set.
-func HasEntityRelations(entity api.Entity) bool {
-	relations, ok := entity["relations"].(map[string]interface{})
-	if !ok || relations == nil {
-		return false
-	}
-	return len(relations) > 0
-}
