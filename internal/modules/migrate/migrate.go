@@ -1742,6 +1742,8 @@ func (m *Module) importToTarget(ctx context.Context, data *export.Data, diffResu
 										addPageUpdateError(lastErr)
 									} else if updated {
 										markPageUpdated()
+									} else if !import_module.IsAgentIdentifierError(retryErr) {
+										addPageUpdateError(retryErr)
 									} else {
 										addPageWarning(import_module.WidgetsRejectedMessage(pageID))
 									}

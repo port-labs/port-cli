@@ -2251,14 +2251,16 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 		}
 		i.errors.Add(err, "page", pageID)
 	}
-	updateWithoutWidgets := func() {
+	updateWithoutWidgets := func(cause error) {
 		updated, err := UpdatePageWithoutWidgets(ctx, i.client, pageID, pageForUpdate)
 		if err != nil {
 			pageUpdateFailed(err)
 		} else if updated {
 			result.PagesUpdated++
-		} else {
+		} else if IsAgentIdentifierError(cause) {
 			warnProtectedPage(WidgetsRejectedMessage(pageID))
+		} else {
+			pageUpdateFailed(cause)
 		}
 	}
 
@@ -2289,7 +2291,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 		// Create failed with agentIdentifier — check if the page already exists.
 		existingPage, fetchErr := i.client.GetPage(ctx, pageID)
 		if fetchErr == nil && existingPage != nil {
-			updateWithoutWidgets()
+			updateWithoutWidgets(err)
 		} else {
 			i.errors.Add(err, "page", pageID)
 		}
@@ -2329,7 +2331,7 @@ func (i *Importer) importPage(ctx context.Context, page api.Page, result *Result
 				_, retryErr := i.client.UpdatePage(ctx, pageID, pageForUpdate)
 				if retryErr != nil {
 					// Last resort: update without widgets.
-					updateWithoutWidgets()
+					updateWithoutWidgets(retryErr)
 				} else {
 					result.PagesUpdated++
 				}

@@ -1747,6 +1747,7 @@ func TestImportToTarget_ProtectedPageRetryOutcomes(t *testing.T) {
 		{name: "layout-managed after the no-nav retry is a warning", patches: []map[string]interface{}{additionalProperty, layoutManaged}, patchStatus: http.StatusUnprocessableEntity, wantWarning: true},
 		{name: "non-layout server error is an error", patches: []map[string]interface{}{{"ok": false, "error": "not_implemented"}}, patchStatus: http.StatusNotImplemented, wantError: true},
 		{name: "agent widget rejected on update is a warning, not an update", patches: []map[string]interface{}{agentRejected, agentRejected}, patchStatus: http.StatusUnprocessableEntity, wantWarning: true},
+		{name: "another failure after an agent widget retry is an error", patches: []map[string]interface{}{agentRejected, {"ok": false, "error": "not_implemented"}}, patchStatus: http.StatusUnprocessableEntity, wantError: true},
 		{name: "create refused for a generated page falls back to update", create: true, posts: []map[string]interface{}{notCreatable}, wantUpdated: 1},
 		{name: "create refused after the no-nav retry falls back to update", create: true, posts: []map[string]interface{}{additionalProperty, notCreatable}, wantUpdated: 1},
 	}

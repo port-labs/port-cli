@@ -579,6 +579,11 @@ func TestImportPages_ProtectedPageRetryOutcomes(t *testing.T) {
 			wantWarning: true,
 		},
 		{
+			name:      "another failure after an agent widget retry is an error",
+			patches:   []pageResponse{pageAgentIdentifierResponse, {http.StatusNotImplemented, map[string]interface{}{"ok": false, "error": "not_implemented"}}},
+			wantError: true,
+		},
+		{
 			name:        "widgets are updated without trying to create the page",
 			wantUpdated: 1,
 		},
