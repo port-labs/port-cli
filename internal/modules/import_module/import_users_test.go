@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -102,25 +104,12 @@ func TestUserToEntity(t *testing.T) {
 	})
 }
 
-// serveUsers answers GET /users with the given emails and reports whether it handled r.
-func serveUsers(w http.ResponseWriter, r *http.Request, emails ...string) bool {
-	if r.Method != http.MethodGet || r.URL.Path != "/users" {
-		return false
-	}
-	users := make([]map[string]interface{}, 0, len(emails))
-	for _, email := range emails {
-		users = append(users, map[string]interface{}{"email": email})
-	}
-	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": users})
-	return true
-}
-
 func TestImportUsers_ExistingUsersNeverSentInCreateRequest(t *testing.T) {
 	var mu sync.Mutex
 	var creates, updates []map[string]interface{}
 
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) || serveUsers(w, r, "alice@example.com") {
+		if authHandler(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -141,13 +130,11 @@ func TestImportUsers_ExistingUsersNeverSentInCreateRequest(t *testing.T) {
 		http.NotFound(w, r)
 	})
 
-	users := []api.User{
-		{"email": "alice@example.com", "type": "MEMBER", "status": "ACTIVE"},
-		{"email": "bob@example.com", "type": "MEMBER", "status": "ACTIVE"},
-	}
+	toCreate := []api.User{{"email": "bob@example.com", "type": "MEMBER", "status": "ACTIVE"}}
+	toUpdate := []api.User{{"email": "alice@example.com", "type": "MEMBER", "status": "ACTIVE"}}
 	importer := NewImporter(client)
 	result := &Result{}
-	importer.importUsers(context.Background(), users, result, true)
+	importer.importUsers(context.Background(), toCreate, toUpdate, result, true)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -172,7 +159,7 @@ func TestImportUsers_ConflictTriggersUpsert(t *testing.T) {
 	var callCount int32
 
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) || serveUsers(w, r) {
+		if authHandler(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -218,7 +205,7 @@ func TestImportUsers_ConflictTriggersUpsert(t *testing.T) {
 
 	importer := NewImporter(client)
 	result := &Result{}
-	importer.importUsers(context.Background(), users, result, false)
+	importer.importUsers(context.Background(), users, nil, result, false)
 
 	if result.UsersCreated != 1 {
 		t.Errorf("UsersCreated = %d; want 1", result.UsersCreated)
@@ -233,7 +220,7 @@ func TestImportUsers_ConflictTriggersUpsert(t *testing.T) {
 
 func TestImportUsers_TransportError(t *testing.T) {
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) || serveUsers(w, r) {
+		if authHandler(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -250,7 +237,7 @@ func TestImportUsers_TransportError(t *testing.T) {
 
 	importer := NewImporter(client)
 	result := &Result{}
-	importer.importUsers(context.Background(), users, result, false)
+	importer.importUsers(context.Background(), users, nil, result, false)
 
 	if result.UsersCreated != 0 {
 		t.Errorf("UsersCreated = %d; want 0 on transport error", result.UsersCreated)
@@ -262,11 +249,48 @@ func TestImportUsers_TransportError(t *testing.T) {
 	}
 }
 
+func TestExecute_ReadsTargetUsersOnce(t *testing.T) {
+	var userReads, updates int32
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/users":
+			atomic.AddInt32(&userReads, 1)
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "alice@example.com", "firstName": "Old"}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk":
+			if r.URL.Query().Get("upsert") != "true" {
+				t.Errorf("existing user must not be sent in a create request")
+			}
+			atomic.AddInt32(&updates, 1)
+			json.NewEncoder(w).Encode(map[string]interface{}{"errors": []interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	})
+
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	if err := os.WriteFile(inputPath, []byte(`{"blueprints":[],"users":[{"email":"alice@example.com","firstName":"New"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := (&Module{client: client}).Execute(context.Background(), Options{InputPath: inputPath, IncludeResources: []string{"users"}})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if result.UsersUpdated != 1 || atomic.LoadInt32(&updates) != 1 {
+		t.Errorf("UsersUpdated = %d with %d update requests; want 1 and 1", result.UsersUpdated, updates)
+	}
+	if got := atomic.LoadInt32(&userReads); got != 1 {
+		t.Errorf("GET /users called %d times; want 1", got)
+	}
+}
+
 func TestImportUsers_SkipsEmptyEmail(t *testing.T) {
 	var callCount int32
 
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) || serveUsers(w, r) {
+		if authHandler(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -289,10 +313,11 @@ func TestImportUsers_SkipsEmptyEmail(t *testing.T) {
 		{"firstName": "NoEmail"},       // missing email key — skip
 		{"email": "valid@example.com"}, // valid
 	}
+	users, _, _ = (&DiffComparer{}).compareUsers(users, nil, nil)
 
 	importer := NewImporter(client)
 	result := &Result{}
-	importer.importUsers(context.Background(), users, result, false)
+	importer.importUsers(context.Background(), users, nil, result, false)
 
 	if result.UsersCreated != 1 {
 		t.Errorf("UsersCreated = %d; want 1", result.UsersCreated)
@@ -306,7 +331,7 @@ func TestImportUsers_BatchBoundary(t *testing.T) {
 	var callCount int32
 
 	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if authHandler(w, r) || serveUsers(w, r) {
+		if authHandler(w, r) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/blueprints/_user/entities/bulk" {
@@ -325,7 +350,7 @@ func TestImportUsers_BatchBoundary(t *testing.T) {
 
 	importer := NewImporter(client)
 	result := &Result{}
-	importer.importUsers(context.Background(), users, result, false)
+	importer.importUsers(context.Background(), users, nil, result, false)
 
 	if result.UsersCreated != 21 {
 		t.Errorf("UsersCreated = %d; want 21", result.UsersCreated)

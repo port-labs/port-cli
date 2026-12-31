@@ -261,6 +261,22 @@ func (d *DiffComparer) compareBlueprints(importBPs, currentBPs []api.Blueprint, 
 	return create, update, skip
 }
 
+// _user upserts merge, so a value the source does not send stays in the target and is not a difference.
+func keptByUserMerge(sent, current api.Entity) api.Entity {
+	notSentIn := func(sent map[string]interface{}) func(string) bool {
+		return func(k string) bool { _, ok := sent[k]; return !ok }
+	}
+	narrowed := api.Entity(withoutKeys(current, notSentIn(sent)))
+	for _, section := range []string{"properties", "relations"} {
+		sentItems, sentOK := sent[section].(map[string]interface{})
+		currentItems, currentOK := current[section].(map[string]interface{})
+		if sentOK && currentOK {
+			narrowed[section] = withoutKeys(currentItems, notSentIn(sentItems))
+		}
+	}
+	return narrowed
+}
+
 // compareEntities compares import entities with current entities.
 func (d *DiffComparer) compareEntities(importEnts, currentEnts []api.Entity, includeResources []string) (create, update, skip []api.Entity) {
 	if !shouldImport("entities", includeResources) {
@@ -288,7 +304,7 @@ func (d *DiffComparer) compareEntities(importEnts, currentEnts []api.Entity, inc
 		currentEnt, exists := currentMap[key]
 		if blueprintID == "_user" {
 			ent = withoutUserStatus(ent)
-			currentEnt = withoutUserStatus(currentEnt)
+			currentEnt = keptByUserMerge(ent, currentEnt)
 		}
 		if !exists {
 			create = append(create, ent)

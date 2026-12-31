@@ -922,7 +922,7 @@ func TestImportFolders_CreatedBeforePages(t *testing.T) {
 	}
 
 	result := &Result{}
-	if err := importer.importOtherResources(context.Background(), data, Options{IncludeResources: []string{"pages"}}, result); err != nil {
+	if err := importer.importOtherResources(context.Background(), data, &DiffResult{}, Options{IncludeResources: []string{"pages"}}, result); err != nil {
 		t.Fatalf("importOtherResources error: %v", err)
 	}
 
@@ -976,7 +976,7 @@ func TestImportOtherResources_SkipEntities_SkipsTeamsAndUsers(t *testing.T) {
 	}
 	result := &Result{}
 	opts := Options{SkipEntities: true}
-	if err := importer.importOtherResources(context.Background(), data, opts, result); err != nil {
+	if err := importer.importOtherResources(context.Background(), data, &DiffResult{}, opts, result); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if teamsHit {
@@ -1778,6 +1778,47 @@ func TestMergeBlueprintInto(t *testing.T) {
 			desired:  api.Blueprint{"schema": map[string]interface{}{}},
 			want:     api.Blueprint{"schema": map[string]interface{}{"properties": props("target_only")}},
 		},
+		{
+			name: "drops a target property and its required entry when desired defines it as a calculation",
+			existing: api.Blueprint{"schema": map[string]interface{}{
+				"properties": props("moved", "target_only"),
+				"required":   []interface{}{"moved", "target_only"},
+			}},
+			desired: api.Blueprint{"calculationProperties": map[string]interface{}{"moved": "calc"}},
+			want: api.Blueprint{
+				"schema": map[string]interface{}{
+					"properties": props("target_only"),
+					"required":   []interface{}{"target_only"},
+				},
+				"calculationProperties": map[string]interface{}{"moved": "calc"},
+			},
+		},
+		{
+			name: "drops target items from every section when desired defines them as properties",
+			existing: api.Blueprint{
+				"relations":             map[string]interface{}{"a": "t", "target_rel": "t"},
+				"calculationProperties": map[string]interface{}{"b": "t"},
+				"mirrorProperties":      map[string]interface{}{"c": "t"},
+				"aggregationProperties": map[string]interface{}{"d": "t"},
+			},
+			desired: api.Blueprint{"schema": map[string]interface{}{"properties": props("a", "b", "c", "d")}},
+			want: api.Blueprint{
+				"schema":                map[string]interface{}{"properties": props("a", "b", "c", "d")},
+				"relations":             map[string]interface{}{"target_rel": "t"},
+				"calculationProperties": map[string]interface{}{},
+				"mirrorProperties":      map[string]interface{}{},
+				"aggregationProperties": map[string]interface{}{},
+			},
+		},
+		{
+			name:     "drops a target property when desired defines it as a relation",
+			existing: api.Blueprint{"schema": map[string]interface{}{"properties": props("owner")}},
+			desired:  api.Blueprint{"relations": map[string]interface{}{"owner": "r"}},
+			want: api.Blueprint{
+				"schema":    map[string]interface{}{"properties": props()},
+				"relations": map[string]interface{}{"owner": "r"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1786,6 +1827,65 @@ func TestMergeBlueprintInto(t *testing.T) {
 				t.Errorf("expected %v, got %v", tt.want, tt.existing)
 			}
 		})
+	}
+}
+
+func TestImportBlueprints_PropertyMovedToCalculation(t *testing.T) {
+	var mu sync.Mutex
+	stored := map[string]interface{}{
+		"identifier": "service",
+		"schema": map[string]interface{}{
+			"properties": map[string]interface{}{"moved": map[string]interface{}{"type": "string"}, "target_only": map[string]interface{}{"type": "string"}},
+			"required":   []interface{}{"moved"},
+		},
+	}
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if authHandler(w, r) {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/blueprints":
+			http.Error(w, `{"error":"identifier_taken"}`, http.StatusConflict)
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []interface{}{stored}})
+		case r.Method == http.MethodGet && r.URL.Path == "/blueprints/service":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": stored})
+		case r.Method == http.MethodPut && r.URL.Path == "/blueprints/service":
+			body := map[string]interface{}{}
+			json.NewDecoder(r.Body).Decode(&body)
+			for id := range blueprintSectionItems(body, "calculationProperties") {
+				if _, taken := blueprintSectionItems(body, "schema")[id]; taken {
+					http.Error(w, `{"error":"blueprint_attribute_identifier_taken"}`, http.StatusConflict)
+					return
+				}
+			}
+			stored = body
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprint": body})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	importer := NewImporter(client)
+	err := importer.importBlueprints(context.Background(), []api.Blueprint{{
+		"identifier":            "service",
+		"schema":                map[string]interface{}{"properties": map[string]interface{}{}},
+		"calculationProperties": map[string]interface{}{"moved": map[string]interface{}{"type": "string", "calculation": ".title"}},
+	}}, &Result{})
+	if err != nil {
+		t.Fatalf("importBlueprints: %v", err)
+	}
+	if errs := importer.CollectedErrors(); len(errs) != 0 {
+		t.Fatalf("expected the property to become a calculation, got errors %v", errs)
+	}
+	props := blueprintSectionItems(stored, "schema")
+	if props["moved"] != nil || props["target_only"] == nil {
+		t.Errorf("expected only the moved property to be dropped, got %v", props)
+	}
+	if blueprintSectionItems(stored, "calculationProperties")["moved"] == nil {
+		t.Errorf("expected the calculation to be stored, got %v", stored["calculationProperties"])
 	}
 }
 

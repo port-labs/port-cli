@@ -2320,10 +2320,11 @@ func TestExportFromSource_AutomationsIncludeOnlyAutomationTriggers(t *testing.T)
 
 func TestImportToTarget_BlueprintUpdateKeepsTargetOnlyItems(t *testing.T) {
 	keyedSections := []string{"relations", "calculationProperties", "mirrorProperties", "aggregationProperties"}
-	section := func(prefix string) map[string]interface{} {
+	// Port requires an identifier to be unique across a blueprint's sections.
+	section := func(prefix, name string) map[string]interface{} {
 		return map[string]interface{}{
-			prefix + "_only": map[string]interface{}{"title": prefix},
-			"shared":         map[string]interface{}{"title": prefix},
+			prefix + "_only_" + name: map[string]interface{}{"title": prefix},
+			"shared_" + name:         map[string]interface{}{"title": prefix},
 		}
 	}
 
@@ -2340,12 +2341,12 @@ func TestImportToTarget_BlueprintUpdateKeepsTargetOnlyItems(t *testing.T) {
 		"schema":     map[string]interface{}{"properties": map[string]interface{}{"size": map[string]interface{}{"type": "string"}}},
 	}
 	for _, name := range keyedSections {
-		stored[name] = section("target")
-		source[name] = section("source")
+		stored[name] = section("target", name)
+		source[name] = section("source", name)
 	}
 	source["relations"] = map[string]interface{}{
-		"source_only": map[string]interface{}{"title": "source", "target": "service"},
-		"shared":      map[string]interface{}{"title": "source", "target": "service"},
+		"source_only_relations": map[string]interface{}{"title": "source", "target": "service"},
+		"shared_relations":      map[string]interface{}{"title": "source", "target": "service"},
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2397,8 +2398,8 @@ func TestImportToTarget_BlueprintUpdateKeepsTargetOnlyItems(t *testing.T) {
 	}
 	for _, name := range keyedSections {
 		items, _ := stored[name].(map[string]interface{})
-		shared, _ := items["shared"].(map[string]interface{})
-		if items["source_only"] == nil || items["target_only"] == nil || shared["title"] != "source" {
+		shared, _ := items["shared_"+name].(map[string]interface{})
+		if items["source_only_"+name] == nil || items["target_only_"+name] == nil || shared["title"] != "source" {
 			t.Errorf("%s: expected source and target-only items with the source winning on conflict, got %v", name, items)
 		}
 	}

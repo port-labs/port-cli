@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/port-labs/port-cli/internal/api"
+	entitystream "github.com/port-labs/port-cli/internal/modules/entity_stream"
 	"github.com/port-labs/port-cli/internal/modules/export"
 )
 
@@ -122,6 +123,24 @@ func TestCompareBlueprints_TargetOnlyItemsDoNotCauseUpdate(t *testing.T) {
 	_, update, _ = comparer.compareBlueprints(source, current, nil)
 	if len(update) != 1 {
 		t.Fatalf("expected a new source property to cause an update, got %d", len(update))
+	}
+}
+
+func TestCompareBlueprints_MovedPropertyIsUpdateAndKeepsCurrentIntact(t *testing.T) {
+	moved := map[string]interface{}{"moved": map[string]interface{}{"type": "string"}}
+	source := []api.Blueprint{{"identifier": "service", "calculationProperties": moved}}
+	current := []api.Blueprint{{
+		"identifier": "service",
+		"schema":     map[string]interface{}{"properties": moved, "required": []interface{}{"moved"}},
+	}}
+
+	_, update, _ := (&DiffComparer{}).compareBlueprints(source, current, nil)
+	if len(update) != 1 {
+		t.Fatalf("expected a moved property to cause an update, got %d", len(update))
+	}
+	schema, _ := current[0]["schema"].(map[string]interface{})
+	if required, _ := schema["required"].([]interface{}); len(required) != 1 || blueprintSectionItems(current[0], "schema")["moved"] == nil {
+		t.Errorf("comparison must not change the target's data, got %v", current[0])
 	}
 }
 
@@ -313,5 +332,53 @@ func TestCompareEntities_IgnoresUserStatus(t *testing.T) {
 	}
 	if len(update) != 1 || update[0]["identifier"] != "bob@example.com" {
 		t.Errorf("update = %v; want bob@example.com", update)
+	}
+}
+
+func TestCompareEntities_TargetOnlyValues(t *testing.T) {
+	entity := func(blueprint string, extra bool, role string) api.Entity {
+		props := map[string]interface{}{"port_role": role}
+		rels := map[string]interface{}{"okta": "o-1"}
+		ent := api.Entity{"identifier": "alice@example.com", "blueprint": blueprint, "properties": props, "relations": rels}
+		if extra {
+			props["target_only"] = "x"
+			rels["target_rel"] = "y"
+			ent["icon"] = "User"
+		}
+		return ent
+	}
+	tests := []struct {
+		name       string
+		blueprint  string
+		sourceRole string
+		wantUpdate bool
+	}{
+		{"_user keeps target-only values on merge, so they are not a difference", "_user", "Member", false},
+		{"_user value that the source sends is still compared", "_user", "Admin", true},
+		{"other blueprints are replaced, so a target-only value is a difference", "service", "Member", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			desired, current := entity(tt.blueprint, false, tt.sourceRole), entity(tt.blueprint, true, "Member")
+			_, update, _ := (&DiffComparer{}).compareEntities([]api.Entity{desired}, []api.Entity{current}, nil)
+			if (len(update) == 1) != tt.wantUpdate {
+				t.Errorf("compareEntities update = %v; want update %v", update, tt.wantUpdate)
+			}
+
+			result := &Result{}
+			err := NewImporter(api.NewClient(api.ClientOpts{})).ImportBlueprintEntities(
+				context.Background(), tt.blueprint,
+				entitystream.EntityIterator(1, func(yield func(api.Entity) error) error { return yield(desired) }),
+				entitystream.BlueprintEntitySourceFunc(func(_ context.Context, _ string, yield func([]api.Entity) error) error {
+					return yield([]api.Entity{current})
+				}),
+				EntityStreamOptions{}, result, true, &EntityImportContext{}, t.TempDir())
+			if err != nil {
+				t.Fatalf("ImportBlueprintEntities: %v", err)
+			}
+			if (result.EntitiesUpdated == 1) != tt.wantUpdate {
+				t.Errorf("stream import updated = %d; want update %v", result.EntitiesUpdated, tt.wantUpdate)
+			}
+		})
 	}
 }
