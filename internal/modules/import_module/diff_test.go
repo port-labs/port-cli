@@ -2,6 +2,10 @@ package import_module
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/port-labs/port-cli/internal/api"
@@ -63,6 +67,20 @@ func TestComparePermissions_NewEntry(t *testing.T) {
 	}
 	if changes[0].Identifier != "service" {
 		t.Errorf("expected identifier 'service', got %q", changes[0].Identifier)
+	}
+}
+
+func TestCompareTeams_NullDescriptionMatchesEmpty(t *testing.T) {
+	comparer := &DiffComparer{}
+	current := []api.Team{{"name": "Backend", "description": ""}, {"name": "Frontend", "description": ""}}
+	desired := []api.Team{{"name": "Backend", "description": nil}, {"name": "Frontend", "description": "Web"}}
+
+	_, update, skip := comparer.compareTeams(desired, current, nil)
+	if len(skip) != 1 || skip[0]["name"] != "Backend" {
+		t.Errorf("skip = %v; want Backend (null and empty description)", skip)
+	}
+	if len(update) != 1 || update[0]["name"] != "Frontend" {
+		t.Errorf("update = %v; want Frontend", update)
 	}
 }
 
@@ -222,3 +240,68 @@ func TestCompare_ActionPermissions(t *testing.T) {
 
 // Compile-time check: Context import used to avoid unused import error.
 var _ = context.Background
+
+func TestCompare_UnreadableTargetTeamsAndUsers(t *testing.T) {
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case authHandler(w, r):
+		case r.URL.Path == "/teams" || r.URL.Path == "/users":
+			http.Error(w, `{"ok":false}`, http.StatusForbidden)
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	})
+	data := &export.Data{Teams: []api.Team{{"name": "Backend"}}, Users: []api.User{{"email": "a@example.com"}}}
+
+	diff, err := NewDiffComparer(client).Compare(context.Background(), data, Options{SkipBlueprintEntities: true})
+	if err != nil {
+		t.Fatalf("a default run must not fail when teams and users can't be read: %v", err)
+	}
+	if filtered := diff.FilterData(data); len(filtered.Teams) != 0 || len(filtered.Users) != 0 {
+		t.Errorf("unreadable teams and users must not be imported, got %v and %v", filtered.Teams, filtered.Users)
+	}
+	if len(diff.Warnings) != 2 {
+		t.Errorf("expected a warning each for teams and users, got %v", diff.Warnings)
+	}
+
+	diff, err = NewDiffComparer(client).Compare(context.Background(), &export.Data{}, Options{SkipBlueprintEntities: true})
+	if err != nil || len(diff.Warnings) != 0 {
+		t.Errorf("expected no warnings when there is nothing to import, got %v (err %v)", diff, err)
+	}
+
+	for _, resource := range []string{"teams", "users"} {
+		if _, err := NewDiffComparer(client).Compare(context.Background(), data, Options{IncludeResources: []string{resource}}); err == nil {
+			t.Errorf("expected --include %s to fail when it can't be read", resource)
+		}
+	}
+}
+
+func TestExecute_UnreadableTargetUsersAreSkippedWithWarning(t *testing.T) {
+	_, client := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case authHandler(w, r):
+		case r.URL.Path == "/users":
+			http.Error(w, `{"ok":false}`, http.StatusForbidden)
+		case r.URL.Path == "/blueprints/_user/entities/bulk":
+			t.Error("no user may be sent when the target's users can't be read")
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	})
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	if err := os.WriteFile(inputPath, []byte(`{"blueprints":[{"identifier":"service"}],"users":[{"email":"a@example.com"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dryRun := range []bool{true, false} {
+		result, err := (&Module{client: client}).Execute(context.Background(), Options{InputPath: inputPath, DryRun: dryRun})
+		if err != nil {
+			t.Fatalf("dryRun=%v: %v", dryRun, err)
+		}
+		if result.UsersCreated != 0 || result.UsersUpdated != 0 {
+			t.Errorf("dryRun=%v: expected no users counted, got %d created and %d updated", dryRun, result.UsersCreated, result.UsersUpdated)
+		}
+		if len(result.Warnings) != 1 || result.Warnings[0].Type != "unavailable_resource" {
+			t.Errorf("dryRun=%v: expected one unavailable_resource warning, got %v", dryRun, result.Warnings)
+		}
+	}
+}

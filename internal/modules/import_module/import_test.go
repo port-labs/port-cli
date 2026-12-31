@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -32,8 +33,11 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 			{"identifier": "sc1", "blueprintIdentifier": "_rule_result"},
 		},
 		Actions: []api.Action{
-			{"identifier": "a1", "blueprint": "_rule_result"},
-			{"identifier": "a2", "blueprint": "service"},
+			{"identifier": "a1", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "_rule_result"}},
+			{"identifier": "a2", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "service"}},
+			{"identifier": "a3", "blueprint": "_rule_result"},
+			{"identifier": "a4", "trigger": map[string]interface{}{"type": "automation"}},
+			{"identifier": "a5", "trigger": map[string]interface{}{"type": "automation", "event": map[string]interface{}{"type": "ENTITY_CREATED", "blueprintIdentifier": "_rule_result"}}},
 		},
 		BlueprintPermissions: map[string]api.Permissions{
 			"_rule_result": {"read": []string{"everyone"}},
@@ -42,6 +46,9 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 		ActionPermissions: map[string]api.Permissions{
 			"a1": {"execute": []string{"everyone"}},
 			"a2": {"execute": []string{"everyone"}},
+			"a3": {"execute": []string{"everyone"}},
+			"a4": {"execute": []string{"everyone"}},
+			"a5": {"execute": []string{"everyone"}},
 		},
 	}
 
@@ -56,8 +63,16 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 	if len(data.Scorecards) != 0 {
 		t.Errorf("expected 0 scorecards, got %d", len(data.Scorecards))
 	}
-	if len(data.Actions) != 1 {
-		t.Errorf("expected 1 action (only non-excluded blueprint action kept), got %d", len(data.Actions))
+	var keptActions []string
+	for _, a := range data.Actions {
+		id, ok := a["identifier"].(string)
+		if !ok {
+			t.Fatalf("action without a string identifier: %v", a)
+		}
+		keptActions = append(keptActions, id)
+	}
+	if !reflect.DeepEqual(keptActions, []string{"a2", "a4"}) {
+		t.Errorf("expected actions [a2 a4] (excluded blueprint actions removed), got %v", keptActions)
 	}
 	if _, ok := data.BlueprintPermissions["_rule_result"]; ok {
 		t.Error("expected BlueprintPermissions entry for excluded blueprint '_rule_result' to be removed")
@@ -70,6 +85,34 @@ func TestApplyDataExclusion_Deep(t *testing.T) {
 	}
 	if _, ok := data.ActionPermissions["a2"]; !ok {
 		t.Error("expected ActionPermissions entry for non-excluded action 'a2' to be present")
+	}
+	if _, ok := data.ActionPermissions["a3"]; ok {
+		t.Error("expected ActionPermissions entry for legacy excluded action 'a3' to be removed")
+	}
+	if _, ok := data.ActionPermissions["a4"]; !ok {
+		t.Error("expected ActionPermissions entry for org-wide automation 'a4' to be present")
+	}
+	if _, ok := data.ActionPermissions["a5"]; ok {
+		t.Error("expected ActionPermissions entry for excluded automation 'a5' to be removed")
+	}
+}
+
+func TestApplyDataExclusion_EmptyBlueprintIDKeepsOrgWideActions(t *testing.T) {
+	data := &export.Data{
+		Actions: []api.Action{
+			{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "service"}},
+			{"identifier": "org-wide", "trigger": map[string]interface{}{"type": "automation"}},
+		},
+		ActionPermissions: map[string]api.Permissions{"org-wide": {"execute": []string{"everyone"}}},
+	}
+
+	applyDataExclusion(data, []string{"service", ""}, nil, false, false)
+
+	if len(data.Actions) != 1 || data.Actions[0]["identifier"] != "org-wide" {
+		t.Errorf("expected only the org-wide automation to be kept, got %v", data.Actions)
+	}
+	if _, ok := data.ActionPermissions["org-wide"]; !ok {
+		t.Error("expected the org-wide automation's permissions to be kept")
 	}
 }
 
@@ -165,6 +208,123 @@ func TestModuleExecute_DryRunStreamsEntities(t *testing.T) {
 	}
 	if searchCalls != 2 {
 		t.Fatalf("expected 2 current-entity search calls, got %d", searchCalls)
+	}
+}
+
+func TestModuleExecute_StreamingImportDiffsAndImportsTeamsAndUsers(t *testing.T) {
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	content := `{
+  "blueprints": [{"identifier":"service","title":"Service"}],
+  "entities": [{"identifier":"svc","blueprint":"service","title":"Svc"}],
+  "teams": [{"name":"Backend"},{"name":"Frontend"}],
+  "users": [{"email":"a@example.com"},{"email":"b@example.com"}]
+}`
+	if err := os.WriteFile(inputPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+
+	var mu sync.Mutex
+	var createdTeams, upsertedUsers []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/blueprints" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok":         true,
+				"blueprints": []map[string]interface{}{{"identifier": "service", "title": "Service"}},
+			})
+		case r.URL.Path == "/teams" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "teams": []map[string]interface{}{{"name": "Backend"}}})
+		case r.URL.Path == "/users" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "a@example.com"}}})
+		case r.URL.Path == "/teams" && r.Method == http.MethodPost:
+			var team map[string]interface{}
+			json.NewDecoder(r.Body).Decode(&team)
+			mu.Lock()
+			createdTeams = append(createdTeams, fmt.Sprint(team["name"]))
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		case r.URL.Path == "/blueprints/_user/entities/bulk":
+			var body struct {
+				Entities []map[string]interface{} `json:"entities"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			for _, e := range body.Entities {
+				upsertedUsers = append(upsertedUsers, fmt.Sprint(e["identifier"]))
+			}
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	module := NewModule(nil, &config.OrganizationConfig{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	result, err := module.Execute(context.Background(), Options{InputPath: inputPath})
+	if err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if len(createdTeams) != 1 || createdTeams[0] != "Frontend" {
+		t.Errorf("expected only the new team Frontend to be created, got %v", createdTeams)
+	}
+	if len(upsertedUsers) != 1 || upsertedUsers[0] != "b@example.com" {
+		t.Errorf("expected only the new user b@example.com to be written, got %v", upsertedUsers)
+	}
+	if result.TeamsCreated != 1 || result.UsersCreated != 1 {
+		t.Errorf("expected 1 team and 1 user created, got %d teams and %d users", result.TeamsCreated, result.UsersCreated)
+	}
+}
+
+func TestModuleExecute_SkipBlueprintEntitiesDoesNotStreamEntities(t *testing.T) {
+	inputPath := filepath.Join(t.TempDir(), "export.json")
+	content := `{
+  "blueprints": [{"identifier":"service","title":"Service"}],
+  "entities": [{"identifier":"svc","blueprint":"service","title":"Svc"}],
+  "teams": [{"name":"Backend"}]
+}`
+	if err := os.WriteFile(inputPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+
+	var mu sync.Mutex
+	var entityWrites, createdTeams []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/blueprints" && r.Method == http.MethodGet:
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok":         true,
+				"blueprints": []map[string]interface{}{{"identifier": "service", "title": "Service"}},
+			})
+		case r.URL.Path == "/teams" && r.Method == http.MethodPost:
+			mu.Lock()
+			createdTeams = append(createdTeams, r.URL.Path)
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		case r.URL.Path == "/blueprints/service/entities/bulk":
+			mu.Lock()
+			entityWrites = append(entityWrites, r.URL.RawQuery)
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "entities": []interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	module := NewModule(nil, &config.OrganizationConfig{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	if _, err := module.Execute(context.Background(), Options{InputPath: inputPath, SkipBlueprintEntities: true}); err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if len(entityWrites) != 0 {
+		t.Errorf("blueprint entities must not be imported with SkipBlueprintEntities, got writes %v", entityWrites)
+	}
+	if len(createdTeams) != 1 {
+		t.Errorf("expected the team to still be imported, got %v", createdTeams)
 	}
 }
 

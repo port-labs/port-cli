@@ -3,7 +3,12 @@ package compare
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -760,5 +765,109 @@ func TestJSONOutputStructure(t *testing.T) {
 	}
 	if bps.Modified[0].Changes[0].Path != "title" {
 		t.Errorf("expected change path 'title', got %s", bps.Modified[0].Changes[0].Path)
+	}
+}
+
+func TestUnavailableResourcesAreNotCompared(t *testing.T) {
+	source := &export.Data{Users: []api.User{{"email": "a@example.com"}}, Teams: []api.Team{{"name": "Backend"}}}
+	target := &export.Data{Teams: []api.Team{{"name": "Backend"}}, Unavailable: map[string]error{"users": errors.New("503")}}
+
+	result := NewDiffer().Diff(source, target, nil)
+	if !result.Identical || result.Users.Summary != (DiffSummary{}) {
+		t.Errorf("users that could not be read must not count as a difference, got %+v", result.Users)
+	}
+
+	target.Blueprints = []api.Blueprint{{"identifier": "service"}}
+	result = NewDiffer().Diff(source, target, nil)
+	formatters := map[string]func(*bytes.Buffer) error{
+		"text":   func(b *bytes.Buffer) error { return NewTextFormatter(b, false, false, nil).Format(result) },
+		"html":   func(b *bytes.Buffer) error { return NewHTMLFormatter(b, false).Format(result) },
+		"simple": func(b *bytes.Buffer) error { return NewHTMLFormatter(b, true).Format(result) },
+	}
+	for name, format := range formatters {
+		var buf bytes.Buffer
+		if err := format(&buf); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(buf.String(), "Users") || !strings.Contains(buf.String(), "Teams") {
+			t.Errorf("%s: expected only the users section to be left out, got %s", name, buf.String())
+		}
+	}
+
+	warnings := unavailableWarnings(&OrgData{Name: "prod", Data: target})
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "users were not compared") || !strings.Contains(warnings[0], "prod") {
+		t.Errorf("expected one warning naming users and the organization, got %v", warnings)
+	}
+}
+
+func TestDiffTeams_NullAndEmptyDescriptionAreEqual(t *testing.T) {
+	source := &export.Data{Teams: []api.Team{{"name": "null", "description": nil}, {"name": "missing"}, {"name": "changed", "description": nil}}}
+	target := &export.Data{Teams: []api.Team{{"name": "null", "description": ""}, {"name": "missing", "description": ""}, {"name": "changed", "description": "Owns billing"}}}
+
+	teams := NewDiffer().Diff(source, target, nil).Teams
+	if len(teams.Modified) != 1 || teams.Modified[0].Identifier != "changed" {
+		t.Errorf("expected only the changed description to be a difference, got %+v", teams.Modified)
+	}
+}
+
+func TestExecute_FileWithoutTeamsAndUsersIsNotADifference(t *testing.T) {
+	write := func(name, content string) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	empty := write("old.json", `{"blueprints":[{"identifier":"service"}],"teams":[],"users":[]}`)
+	full := write("new.json", `{"blueprints":[{"identifier":"service"}],"teams":[{"name":"Backend"}],"users":[{"email":"a@example.com"}]}`)
+	compare := func(source, target string, include ...string) *CompareResult {
+		result, err := NewModule(nil).Execute(context.Background(), Options{SourceFile: source, TargetFile: target, IncludeResources: include})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	for _, result := range []*CompareResult{compare(empty, full), compare(full, empty)} {
+		if !result.Identical || len(result.Warnings) != 2 || !strings.Contains(result.Warnings[0], "old.json contains none") {
+			t.Errorf("expected no difference and a warning for teams and users, got identical=%v warnings=%v", result.Identical, result.Warnings)
+		}
+	}
+	for name, result := range map[string]*CompareResult{"both empty": compare(empty, empty), "not included": compare(empty, full, "blueprints")} {
+		if !result.Identical || len(result.Warnings) != 0 {
+			t.Errorf("%s: expected no difference and no warning, got identical=%v warnings=%v", name, result.Identical, result.Warnings)
+		}
+	}
+
+	for _, opts := range []Options{{SourceFile: empty, TargetFile: full}, {SourceFile: full, TargetFile: empty}} {
+		opts.IncludeResources = []string{"teams"}
+		_, err := NewModule(nil).Execute(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "teams can't be compared because") || !strings.Contains(err.Error(), "old.json") {
+			t.Errorf("expected an error for requested teams that the file doesn't have, got %v", err)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := NewJSONFormatter(&buf).Format(compare(empty, full)); err != nil {
+		t.Fatal(err)
+	}
+	var output JSONOutput
+	if err := json.Unmarshal(buf.Bytes(), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(output.NotCompared, []string{"teams", "users"}) || len(output.Warnings) != 2 {
+		t.Errorf("expected the JSON output to list teams and users as not compared, got %v and %v", output.NotCompared, output.Warnings)
+	}
+	buf.Reset()
+	if err := NewJSONFormatter(&buf).Format(compare(full, full)); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"not_compared": []`) || !strings.Contains(buf.String(), `"warnings": []`) {
+		t.Errorf("expected empty lists when everything was compared, got %s", buf.String())
+	}
+
+	source := &OrgData{Name: "a", Data: &export.Data{}}
+	markMissingFromFile(source, &OrgData{Name: "b", Data: &export.Data{Teams: []api.Team{{"name": "Backend"}}}}, nil)
+	if len(source.Data.Unavailable) != 0 {
+		t.Error("an organization without teams must still be compared")
 	}
 }

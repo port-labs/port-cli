@@ -128,6 +128,50 @@ func TestExportFromSource_SkipSystemBlueprints_ExcludesSchemaAndEntities(t *test
 	}
 }
 
+func TestExportFromSource_ExcludeBlueprintsExcludesTheirActionsAndPermissions(t *testing.T) {
+	var mu sync.Mutex
+	var permissionRequests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []map[string]interface{}{{"identifier": "service"}, {"identifier": "domain"}}})
+		case r.URL.Path == "/actions":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "actions": []map[string]interface{}{
+				{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "service"}},
+				{"identifier": "on-create", "trigger": map[string]interface{}{"type": "automation", "event": map[string]interface{}{"type": "ENTITY_CREATED", "blueprintIdentifier": "service"}}},
+				{"identifier": "domain-action", "trigger": map[string]interface{}{"type": "self-service", "blueprintIdentifier": "domain"}},
+			}})
+		case strings.HasPrefix(r.URL.Path, "/actions/") && strings.HasSuffix(r.URL.Path, "/permissions"):
+			mu.Lock()
+			permissionRequests = append(permissionRequests, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/actions/"), "/permissions"))
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "permissions": map[string]interface{}{"execute": map[string]interface{}{}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	m := &Module{sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	data, _, _, err := m.exportFromSource(context.Background(), Options{SkipEntities: true, ExcludeBlueprints: []string{"service"}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var kept []string
+	for _, action := range data.Actions {
+		id, _ := action["identifier"].(string)
+		kept = append(kept, id)
+	}
+	if strings.Join(kept, ",") != "domain-action" {
+		t.Errorf("expected only domain-action to be migrated, got %v", kept)
+	}
+	if strings.Join(permissionRequests, ",") != "domain-action" {
+		t.Errorf("expected permissions fetched only for domain-action, got %v", permissionRequests)
+	}
+}
+
 func TestExportFromSource_ReturnsEntityBlueprintsWithoutFetchingEntities(t *testing.T) {
 	getEntitiesHit := false
 	searchCalls := 0
@@ -935,6 +979,77 @@ func TestExecute_StreamingEntitiesDryRunAppliesEntityFilter(t *testing.T) {
 	}
 	if result.EntitiesUpdated != 0 {
 		t.Fatalf("expected no updated entities, got %d", result.EntitiesUpdated)
+	}
+}
+
+func TestExecute_StreamingEntitiesDryRunDiffsTeamsAndUsersAgainstTarget(t *testing.T) {
+	orgHandler := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case "/blueprints":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "blueprints": []interface{}{}})
+		case "/teams":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "teams": []map[string]interface{}{{"name": "Backend"}}})
+		case "/users":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "a@example.com"}}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}
+	sourceServer := httptest.NewServer(http.HandlerFunc(orgHandler))
+	defer sourceServer.Close()
+	targetServer := httptest.NewServer(http.HandlerFunc(orgHandler))
+	defer targetServer.Close()
+
+	m := &Module{
+		sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: sourceServer.URL}),
+		targetClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: targetServer.URL}),
+	}
+	result, err := m.Execute(context.Background(), Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if result.TeamsCreated != 0 || result.UsersCreated != 0 {
+		t.Errorf("teams and users already in the target must not be planned as creates, got %d teams and %d users", result.TeamsCreated, result.UsersCreated)
+	}
+	if result.TeamsSkipped != 1 || result.UsersSkipped != 1 {
+		t.Errorf("expected 1 team and 1 user skipped as unchanged, got %d teams and %d users", result.TeamsSkipped, result.UsersSkipped)
+	}
+}
+
+func TestExecute_UnreadableTargetUsersAreSkippedWithWarning(t *testing.T) {
+	orgServer := func(usersStatus int) *api.Client {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/auth/access_token":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+			case r.URL.Path == "/users" && usersStatus != http.StatusOK:
+				http.Error(w, `{"ok":false}`, usersStatus)
+			case r.URL.Path == "/users":
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "users": []map[string]interface{}{{"email": "a@example.com"}}})
+			case r.URL.Path == "/blueprints/_user/entities/bulk":
+				t.Error("no user may be sent when the target's users can't be read")
+			default:
+				json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+			}
+		}))
+		t.Cleanup(server.Close)
+		return api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})
+	}
+
+	m := &Module{sourceClient: orgServer(http.StatusOK), targetClient: orgServer(http.StatusForbidden)}
+	for _, dryRun := range []bool{true, false} {
+		result, err := m.Execute(context.Background(), Options{DryRun: dryRun})
+		if err != nil {
+			t.Fatalf("dryRun=%v: %v", dryRun, err)
+		}
+		if result.UsersCreated != 0 || result.UsersUpdated != 0 {
+			t.Errorf("dryRun=%v: expected no users counted, got %d created and %d updated", dryRun, result.UsersCreated, result.UsersUpdated)
+		}
+		if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "Users were skipped") {
+			t.Errorf("dryRun=%v: expected one warning about users, got %v", dryRun, result.Warnings)
+		}
 	}
 }
 
@@ -2299,5 +2414,45 @@ func TestExportFromSource_AutomationsIncludeOnlyAutomationTriggers(t *testing.T)
 	}
 	if len(data.Actions) != 1 || data.Actions[0]["identifier"] != "ttl-expire" {
 		t.Fatalf("expected only automation action, got %#v", data.Actions)
+	}
+}
+
+func TestExportFromSource_SkipsPermissionsPortDoesNotHave(t *testing.T) {
+	var mu sync.Mutex
+	requested := map[string]bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/auth/access_token":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "accessToken": "tok", "expiresIn": 3600})
+		case r.URL.Path == "/actions":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "actions": []map[string]interface{}{
+				{"identifier": "deploy", "trigger": map[string]interface{}{"type": "self-service"}},
+				{"identifier": "on_change", "trigger": map[string]interface{}{"type": "automation"}},
+			}})
+		case r.URL.Path == "/pages":
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "pages": []map[string]interface{}{
+				{"identifier": "dashboard"}, {"identifier": "serviceEntity", "protected": true},
+			}})
+		case strings.HasSuffix(r.URL.Path, "/permissions"):
+			mu.Lock()
+			requested[r.URL.Path] = true
+			mu.Unlock()
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "permissions": map[string]interface{}{}})
+		default:
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		}
+	}))
+	defer server.Close()
+
+	m := &Module{sourceClient: api.NewClient(api.ClientOpts{ClientID: "id", ClientSecret: "secret", APIURL: server.URL})}
+	data, _, _, err := m.exportFromSource(context.Background(), Options{SkipEntities: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requested) != 2 || !requested["/actions/deploy/permissions"] || !requested["/pages/dashboard/permissions"] {
+		t.Errorf("expected permissions of the self-service action and the normal page only, got %v", requested)
+	}
+	if len(data.Actions) != 2 || len(data.Pages) != 2 {
+		t.Errorf("automations and protected pages must still be migrated, got %d actions and %d pages", len(data.Actions), len(data.Pages))
 	}
 }

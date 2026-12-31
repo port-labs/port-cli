@@ -103,13 +103,7 @@ Use --include to selectively export specific resource types.`,
 			}
 
 			// Parse exclude-blueprints (deep)
-			var excludeBlueprintList []string
-			if excludeBlueprints != "" {
-				excludeBlueprintList = strings.Split(excludeBlueprints, ",")
-				for i := range excludeBlueprintList {
-					excludeBlueprintList[i] = strings.TrimSpace(excludeBlueprintList[i])
-				}
-			}
+			excludeBlueprintList := splitCommaList(excludeBlueprints)
 
 			// Parse exclude-blueprint-schema (schema-only)
 			var excludeBlueprintSchemaList []string
@@ -335,10 +329,6 @@ Use --include to selectively export specific resource types.`,
 					ExcludedBlueprints:       excludeBlueprintList,
 					SchemaExcludedBlueprints: excludeBlueprintSchemaList,
 				})
-				if len(result.TimeoutErrors) > 0 {
-					jsonData["timeout_errors"] = result.TimeoutErrors
-					jsonData["warnings"] = fmt.Sprintf("%d blueprint(s) timed out during export", len(result.TimeoutErrors))
-				}
 				jsonResult := output.JSONResult{
 					Success: true,
 					Message: result.Message,
@@ -369,6 +359,17 @@ Use --include to selectively export specific resource types.`,
 					output.WarningPrintf("  ... and %d more\n", len(result.TimeoutErrors)-limit)
 				}
 				output.WarningPrintln("These blueprints were skipped. Consider exporting them separately or contact Port support if this persists.")
+			}
+
+			if len(result.Warnings) > 0 && shouldPrintErrors(len(result.Warnings), maxErrors) {
+				output.WarningPrintln("\n⚠ Warnings:")
+				limit := errorLimit(len(result.Warnings), maxErrors)
+				for _, warning := range result.Warnings[:limit] {
+					output.WarningPrintf("  - %s\n", warning)
+				}
+				if len(result.Warnings) > limit {
+					output.WarningPrintf("  ... and %d more\n", len(result.Warnings)-limit)
+				}
 			}
 
 			return nil

@@ -3,6 +3,7 @@ package export
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -14,10 +15,12 @@ import (
 
 // Options represents export options.
 type Options struct {
-	OutputPath                    string
-	Blueprints                    []string
-	Format                        string
-	SkipEntities                  bool
+	OutputPath   string
+	Blueprints   []string
+	Format       string
+	SkipEntities bool
+	// Unlike SkipEntities, teams and users are still collected.
+	SkipBlueprintEntities         bool
 	SkipSystemBlueprints          bool // skip _* blueprint schemas and their entities
 	SkipSystemBlueprintProperties bool
 	IncludeRuleResults            bool // include the _rule_result system blueprint and its entities (excluded by default)
@@ -31,7 +34,7 @@ type Options struct {
 	// callers that want the narrowed set call FilterBlueprintsToReferenced
 	// after combining this signal with any other source of "referenced" (e.g.
 	// export.go's separate entity-streaming pass, which never runs inside
-	// Collect when SkipEntities is forced true).
+	// Collect when SkipBlueprintEntities is set).
 	AutoScopeBlueprints bool
 
 	// Per-resource ID filters (client-side, applied after bulk fetch)
@@ -42,6 +45,10 @@ type Options struct {
 	Integrations []string
 	Teams        []string
 	Users        []string
+}
+
+func (o Options) skipsBlueprintEntities() bool {
+	return o.SkipEntities || o.SkipBlueprintEntities
 }
 
 // Validate validates export options.
@@ -76,6 +83,8 @@ type Data struct {
 	Integrations    []api.Integration
 	TimeoutErrors   []string // Blueprints that timed out during export
 	Warnings        []string // Non-fatal issues encountered during collection
+	// Unavailable maps "teams" or "users" to the error when it could not be read, so empty does not mean none exist.
+	Unavailable map[string]error
 	// ReferencedBlueprintIDs is populated when Options.AutoScopeBlueprints is
 	// true: the set of blueprint identifiers that produced at least one
 	// matching entity/scorecard/action during Collect. Always non-nil.
@@ -187,6 +196,35 @@ func SelectActionsForResources(allActions []api.Action, includeActions, includeA
 	return selected
 }
 
+// Empty blueprint IDs are ignored because org-wide automations have no blueprint.
+func ExcludeActionsOfBlueprints(actions []api.Action, blueprintIDs []string) ([]api.Action, map[string]bool) {
+	excludedIDs := make(map[string]bool)
+	exclude := make(map[string]bool, len(blueprintIDs))
+	for _, id := range blueprintIDs {
+		if id != "" {
+			exclude[id] = true
+		}
+	}
+	if len(exclude) == 0 {
+		return actions, excludedIDs
+	}
+	kept := make([]api.Action, 0, len(actions))
+	for _, action := range actions {
+		bpID := api.ActionBlueprintID(action)
+		if bpID == "" {
+			bpID, _ = action["blueprint"].(string)
+		}
+		if exclude[bpID] {
+			if id, _ := action["identifier"].(string); id != "" {
+				excludedIDs[id] = true
+			}
+			continue
+		}
+		kept = append(kept, action)
+	}
+	return kept, excludedIDs
+}
+
 // FilterBlueprintsToReferenced narrows blueprints to only those whose
 // identifier is present in referenced. Used by AutoScopeBlueprints callers
 // once they've finished gathering every signal of "this blueprint is
@@ -199,6 +237,19 @@ func FilterBlueprintsToReferenced(blueprints []api.Blueprint, referenced map[str
 		}
 	}
 	return scoped
+}
+
+// Port stores a team imported with a null description as "".
+func WithEmptyDescription(team api.Team) api.Team {
+	if team["description"] != nil {
+		return team
+	}
+	normalized := make(api.Team, len(team)+1)
+	for k, v := range team {
+		normalized[k] = v
+	}
+	normalized["description"] = ""
+	return normalized
 }
 
 // Collect collects all data from Port API concurrently.
@@ -218,6 +269,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 		ActionPermissions:      make(map[string]api.Permissions),
 		PagePermissions:        make(map[string]api.Permissions),
 		ReferencedBlueprintIDs: make(map[string]bool),
+		Unavailable:            make(map[string]error),
 	}
 
 	// Collect blueprints first (needed for other resources)
@@ -259,7 +311,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 			continue
 		}
 
-		skipEntitiesForBP := opts.SkipEntities || (opts.SkipSystemBlueprints && strings.HasPrefix(bpID, "_"))
+		skipEntitiesForBP := opts.skipsBlueprintEntities() || (opts.SkipSystemBlueprints && strings.HasPrefix(bpID, "_"))
 		if !skipEntitiesForBP && shouldCollect("entities", opts.IncludeResources) {
 			if err := sem.Acquire(ctx, 1); err != nil {
 				return nil, err
@@ -346,12 +398,25 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 		}
 	}
 
+	// A resource the caller did not ask for by name must not fail the whole run.
+	markUnavailable := func(resource string, err error) error {
+		err = fmt.Errorf("failed to get %s: %w", resource, err)
+		if ctx.Err() != nil || slices.Contains(opts.IncludeResources, resource) {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		data.Unavailable[resource] = err
+		data.Warnings = append(data.Warnings, err.Error())
+		return nil
+	}
+
 	// Collect organization-wide resources
 	if !opts.SkipEntities && shouldCollect("teams", opts.IncludeResources) {
 		g.Go(func() error {
 			teams, err := c.client.GetTeams(ctx)
 			if err != nil {
-				return fmt.Errorf("failed to get teams: %w", err)
+				return markUnavailable("teams", err)
 			}
 
 			teams = FilterByField(teams, opts.Teams, "name")
@@ -367,7 +432,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 		g.Go(func() error {
 			users, err := c.client.GetUsers(ctx)
 			if err != nil {
-				return fmt.Errorf("failed to get users: %w", err)
+				return markUnavailable("users", err)
 			}
 
 			users = FilterByField(users, opts.Users, "email")
@@ -392,6 +457,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 				shouldCollect("automations", opts.IncludeResources),
 				opts.Actions,
 			)
+			selectedActions, _ = ExcludeActionsOfBlueprints(selectedActions, opts.ExcludeBlueprints)
 			mu.Lock()
 			data.Actions = append(data.Actions, selectedActions...)
 			if opts.AutoScopeBlueprints {
@@ -407,7 +473,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 			if shouldCollect("action-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, action := range selectedActions {
 					actionID, ok := action["identifier"].(string)
-					if !ok {
+					if !ok || !ActionHasPermissions(action) {
 						continue
 					}
 					aID := actionID // capture for goroutine closure
@@ -456,7 +522,7 @@ func (c *Collector) Collect(ctx context.Context, opts Options) (*Data, error) {
 			if shouldCollect("page-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, page := range pages {
 					pageID, ok := page["identifier"].(string)
-					if !ok || pageID == "" {
+					if !ok || pageID == "" || !PageHasPermissions(page) {
 						continue
 					}
 					pID := pageID
@@ -536,4 +602,16 @@ func ApplyBlueprintExclusions(all []api.Blueprint, excludeDeep, excludeSchema []
 		dataList = append(dataList, bp)
 	}
 	return iterList, dataList
+}
+
+// Port has permissions for self-service actions only and rejects the request for automations.
+func ActionHasPermissions(action api.Action) bool {
+	trigger, _ := action["trigger"].(map[string]interface{})
+	return trigger["type"] != "automation"
+}
+
+// Port has no permissions for the pages it generates and rejects the request.
+func PageHasPermissions(page api.Page) bool {
+	protected, _ := page["protected"].(bool)
+	return !protected
 }

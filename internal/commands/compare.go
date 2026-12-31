@@ -138,6 +138,10 @@ Examples:
 				return fmt.Errorf("comparison failed: %w", err)
 			}
 
+			for _, warning := range result.Warnings {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", warning)
+			}
+
 			// Format output
 			if err := module.FormatOutput(result, opts); err != nil {
 				return fmt.Errorf("failed to format output: %w", err)

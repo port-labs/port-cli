@@ -43,9 +43,11 @@ type ProgressCallback func(phase string, current, total int)
 
 // Options represents import options.
 type Options struct {
-	InputPath                     string
-	DryRun                        bool
-	SkipEntities                  bool
+	InputPath    string
+	DryRun       bool
+	SkipEntities bool
+	// Unlike SkipEntities, teams and users are still diffed and imported.
+	SkipBlueprintEntities         bool
 	SkipSystemBlueprints          bool // skip _* blueprint schemas and their entities
 	SkipSystemBlueprintProperties bool
 	IncludeRuleResults            bool // include _rule_result system blueprint entities (included by default)
@@ -60,11 +62,15 @@ type Options struct {
 	ErrorHandling                 ErrorHandlingOptions
 }
 
+func (o Options) skipsBlueprintEntities() bool {
+	return o.SkipEntities || o.SkipBlueprintEntities
+}
+
 // ValidationWarning represents a pre-import validation warning.
 type ValidationWarning struct {
-	Type    string // "cycle", "missing_dependency", "protected_resource", "orphaned_permission_field"
-	Message string
-	Details []string
+	Type    string   `json:"type"` // "cycle", "missing_dependency", "protected_resource", "orphaned_permission_field"
+	Message string   `json:"message"`
+	Details []string `json:"details,omitempty"`
 }
 
 // Result represents the result of an import operation.
@@ -115,7 +121,7 @@ type SidebarPipelineStep struct {
 func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Load data
 	loader := NewLoader()
-	streamEntities := !opts.SkipEntities && shouldImport("entities", opts.IncludeResources)
+	streamEntities := !opts.skipsBlueprintEntities() && shouldImport("entities", opts.IncludeResources)
 	var data *export.Data
 	var err error
 	if streamEntities {
@@ -139,7 +145,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	comparer := NewDiffComparer(m.client)
 	compareOpts := opts
 	if streamEntities {
-		compareOpts.SkipEntities = true
+		compareOpts.SkipBlueprintEntities = true
 	}
 	diffResult, err := comparer.Compare(ctx, data, compareOpts)
 	if err != nil {
@@ -154,6 +160,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(data, diffResult, opts)
+		result.Warnings = append(result.Warnings, diffResult.Warnings...)
 		if streamEntities {
 			importer := NewImporter(m.client)
 			if opts.ProgressCallback != nil {
@@ -177,12 +184,13 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	}
 	importOpts := opts
 	if streamEntities {
-		importOpts.SkipEntities = true
+		importOpts.SkipBlueprintEntities = true
 	}
 	result, err := importer.Import(ctx, data, importOpts)
 	if err != nil {
 		return nil, fmt.Errorf("import failed: %w", err)
 	}
+	result.Warnings = append(result.Warnings, diffResult.Warnings...)
 	if streamEntities {
 		if err := importer.ImportEntitiesFromStream(ctx, opts.InputPath, opts, result, false); err != nil {
 			return nil, fmt.Errorf("streaming entity import failed: %w", err)
@@ -1028,7 +1036,7 @@ func (i *Importer) updateBlueprintFieldsDirect(ctx context.Context, id string, f
 // importOtherResources imports non-blueprint resources with bounded concurrency.
 func (i *Importer) importOtherResources(ctx context.Context, data *export.Data, opts Options, result *Result) error {
 	// Import entities
-	if !opts.SkipEntities && shouldImport("entities", opts.IncludeResources) {
+	if !opts.skipsBlueprintEntities() && shouldImport("entities", opts.IncludeResources) {
 		if err := i.ImportEntities(ctx, data.Entities, opts.IncludeRuleResults, result); err != nil {
 			return err
 		}
@@ -2947,27 +2955,9 @@ func applyDataExclusion(data *export.Data, excludeDeep, excludeSchema []string, 
 	}
 	data.Scorecards = filteredScorecards
 
-	// Track action IDs for deep-excluded blueprints so we can clean up ActionPermissions
-	excludedActionIDs := make(map[string]bool)
-	for _, a := range data.Actions {
-		bpID, _ := a["blueprint"].(string)
-		if deepSet[bpID] {
-			if actionID, _ := a["identifier"].(string); actionID != "" {
-				excludedActionIDs[actionID] = true
-			}
-		}
-	}
-
 	// Filter actions — only deep exclusion removes them
-	filteredActions := data.Actions[:0:0]
-	for _, a := range data.Actions {
-		bpID, _ := a["blueprint"].(string)
-		if deepSet[bpID] {
-			continue
-		}
-		filteredActions = append(filteredActions, a)
-	}
-	data.Actions = filteredActions
+	var excludedActionIDs map[string]bool
+	data.Actions, excludedActionIDs = export.ExcludeActionsOfBlueprints(data.Actions, excludeDeep)
 
 	// Clean up blueprint permissions for deep exclusions
 	for id := range deepSet {

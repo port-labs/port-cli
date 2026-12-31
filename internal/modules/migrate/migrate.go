@@ -164,7 +164,8 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Diff validation - compare source data with target organization's current state
 	comparer := import_module.NewDiffComparer(m.targetClient)
 	diffOpts := import_module.Options{
-		SkipEntities:                  opts.SkipEntities || streamEntities,
+		SkipEntities:                  opts.SkipEntities,
+		SkipBlueprintEntities:         streamEntities,
 		SkipSystemBlueprints:          opts.SkipSystemBlueprints,
 		SkipSystemBlueprintProperties: opts.SkipSystemBlueprintProperties,
 		IncludeRuleResults:            opts.IncludeRuleResults,
@@ -183,6 +184,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	// Dry run - show what would happen
 	if opts.DryRun {
 		result := m.generateDryRunResult(diffResult)
+		addDiffWarnings(result, diffResult)
 		if streamEntities {
 			if err := m.migrateEntities(ctx, entityBlueprints, opts, result, true, cachedMatchedEntities); err != nil {
 				markMigrationStopped(result, diffResult, err)
@@ -197,6 +199,7 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to import to target: %w", err)
 	}
+	addDiffWarnings(result, diffResult)
 	if streamEntities {
 		if err := m.migrateEntities(ctx, entityBlueprints, opts, result, false, cachedMatchedEntities); err != nil {
 			markMigrationStopped(result, diffResult, err)
@@ -213,6 +216,12 @@ func (m *Module) Execute(ctx context.Context, opts Options) (*Result, error) {
 	}
 	result.DiffResult = diffResult
 	return result, nil
+}
+
+func addDiffWarnings(result *Result, diffResult *import_module.DiffResult) {
+	for _, w := range diffResult.Warnings {
+		result.Warnings = append(result.Warnings, w.Message)
+	}
 }
 
 func markMigrationStopped(result *Result, diffResult *import_module.DiffResult, err error) {
@@ -532,6 +541,7 @@ func (m *Module) exportFromSource(ctx context.Context, opts Options) (*export.Da
 				shouldCollect("automations", opts.IncludeResources),
 				opts.Actions,
 			)
+			selectedActions, _ = export.ExcludeActionsOfBlueprints(selectedActions, opts.ExcludeBlueprints)
 			mu.Lock()
 			data.Actions = append(data.Actions, selectedActions...)
 			if scopeBlueprintsToReferenced {
@@ -547,7 +557,7 @@ func (m *Module) exportFromSource(ctx context.Context, opts Options) (*export.Da
 			if shouldCollect("action-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, action := range selectedActions {
 					actionID, ok := action["identifier"].(string)
-					if !ok {
+					if !ok || !export.ActionHasPermissions(action) {
 						continue
 					}
 					aID := actionID
@@ -595,7 +605,7 @@ func (m *Module) exportFromSource(ctx context.Context, opts Options) (*export.Da
 			if shouldCollect("page-permissions", opts.IncludeResources) || len(opts.IncludeResources) == 0 {
 				for _, page := range pages {
 					pageID, ok := page["identifier"].(string)
-					if !ok || pageID == "" {
+					if !ok || pageID == "" || !export.PageHasPermissions(page) {
 						continue
 					}
 					pID := pageID

@@ -36,8 +36,12 @@ func (f *TextFormatter) Format(result *CompareResult) error {
 	f.formatResourceType("Scorecards", result.Scorecards)
 	f.formatResourceType("Pages", result.Pages)
 	f.formatResourceType("Integrations", result.Integrations)
-	f.formatResourceType("Teams", result.Teams)
-	f.formatResourceType("Users", result.Users)
+	if !result.NotCompared["teams"] {
+		f.formatResourceType("Teams", result.Teams)
+	}
+	if !result.NotCompared["users"] {
+		f.formatResourceType("Users", result.Users)
+	}
 	f.formatResourceType("Automations", result.Automations)
 	f.formatResourceType("Blueprint Permissions", result.BlueprintPermissions)
 	f.formatResourceType("Action Permissions", result.ActionPermissions)

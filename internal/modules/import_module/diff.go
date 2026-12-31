@@ -46,6 +46,7 @@ type DiffResult struct {
 	BlueprintPermissions []PermissionsChange
 	ActionPermissions    []PermissionsChange
 	PagePermissions      []PermissionsChange
+	Warnings             []ValidationWarning
 }
 
 // DiffComparer compares import data with current organization state.
@@ -69,6 +70,7 @@ func (d *DiffComparer) Compare(ctx context.Context, importData *export.Data, opt
 	}
 
 	result := &DiffResult{}
+	importData, result.Warnings = withoutUnavailable(importData, currentData.Unavailable)
 
 	// Compare each resource type
 	result.BlueprintsToCreate, result.BlueprintsToUpdate, result.BlueprintsToSkip = d.compareBlueprints(importData.Blueprints, currentData.Blueprints, opts.IncludeResources)
@@ -94,12 +96,34 @@ func (d *DiffComparer) Compare(ctx context.Context, importData *export.Data, opt
 	return result, nil
 }
 
+// Resources that can't be read from the target are not imported, because existing ones would look new.
+func withoutUnavailable(importData *export.Data, unavailable map[string]error) (*export.Data, []ValidationWarning) {
+	kept := *importData
+	var warnings []ValidationWarning
+	skip := func(resource string, err error) {
+		warnings = append(warnings, ValidationWarning{
+			Type:    "unavailable_resource",
+			Message: fmt.Sprintf("%s were skipped because the target's could not be read: %v", resource, err),
+		})
+	}
+	if err := unavailable["teams"]; err != nil && len(kept.Teams) > 0 {
+		kept.Teams = nil
+		skip("Teams", err)
+	}
+	if err := unavailable["users"]; err != nil && len(kept.Users) > 0 {
+		kept.Users = nil
+		skip("Users", err)
+	}
+	return &kept, warnings
+}
+
 // exportCurrentState exports current state from target organization.
 func (d *DiffComparer) exportCurrentState(ctx context.Context, opts Options) (*export.Data, error) {
 	collector := export.NewCollector(d.client)
 	exportOpts := export.Options{
 		Blueprints:             nil, // Export all
 		SkipEntities:           opts.SkipEntities,
+		SkipBlueprintEntities:  opts.SkipBlueprintEntities,
 		IncludeRuleResults:     opts.IncludeRuleResults,
 		IncludeResources:       opts.IncludeResources,
 		ExcludeBlueprints:      opts.ExcludeBlueprints,
@@ -379,7 +403,7 @@ func (d *DiffComparer) compareTeams(importTeams, currentTeams []api.Team, includ
 		currentTeam, exists := currentMap[name]
 		if !exists {
 			create = append(create, team)
-		} else if !resourcesEqual(team, currentTeam, []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
+		} else if !resourcesEqual(export.WithEmptyDescription(team), export.WithEmptyDescription(currentTeam), []string{"createdBy", "updatedBy", "createdAt", "updatedAt", "id"}) {
 			update = append(update, team)
 		} else {
 			skip = append(skip, team)

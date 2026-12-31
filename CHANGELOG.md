@@ -8,6 +8,18 @@ All notable changes to this project will be documented in this file.
 
 - Software Factory checkpoint type `schema` is now `artifact` in factory module types and examples. The CLI still accepts the legacy `schema` type when reading stages from the API until stored data is migrated.
 
+### Fixed
+
+- `port export` exports teams and users again; since entity streaming was introduced, the exported teams and users were always empty. `--skip-entities` still leaves them out.
+- `port import` imports teams and users again when entities are imported (the default); they were silently skipped. A team whose description is null in the export and empty in the target is no longer updated on every run.
+- `port migrate` compares teams and users with the target again, so existing ones are no longer reported as creates.
+- `port compare` compares teams and users between organizations again. A null and an empty team description count as equal. When an export file has no teams or users but the other side does, that resource is left out with a warning, because older versions and `--skip-entities` leave them out of the file; when that resource is requested with `--include`, the command fails instead. The JSON output lists such resources in `not_compared` and the messages in `warnings`.
+- When teams or users can't be read, `port export`, `port import`, `port migrate` (target only) and `port compare` leave them out with a warning instead of failing. They still fail when the resource is requested with `--include` (or `--teams` / `--users`). `port compare` prints the warning to stderr and doesn't count it as a difference.
+- `port export` shows warnings, such as permissions it could not read, in its text output and with `--output-format json`; they were dropped silently. **The JSON `warnings` field is now always a list of strings.** It used to be a single string, set only when blueprints timed out.
+- `port export`, `port import` and `port migrate` no longer request permissions for automations and Port-generated pages, which Port has none for.
+- `port import --output-format json` includes `warnings` (each with `type`, `message` and optional `details`).
+- `port export`, `port import` and `port migrate` with `--exclude-blueprints` also exclude the excluded blueprints' actions and automations and their permissions, as documented. Export and migrate kept them all, and import matched them on a field current exports don't set. An empty entry (e.g. `--exclude-blueprints service,`) no longer makes import drop org-wide automations. Known limit: actions that are kept but reference an excluded blueprint only through `invocationMethod.blueprintIdentifier` or a `userInputs` relation are not filtered.
+
 ## 0.7.1
 
 ### Changed
